@@ -9,7 +9,6 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.*;
 import android.provider.OpenableColumns;
-import android.provider.DocumentsContract;
 import android.media.MediaMetadataRetriever;
 import android.text.*;
 import android.view.*;
@@ -51,22 +50,7 @@ public class MainActivity extends Activity {
         public void onServiceDisconnected(ComponentName n){bound=false;player=null;refresh();}
 
     };
-    private static final int IMPORT_FOLDER = 182;
-    private void importFolder() {
-        if(importing){message("Import already in progress.");return;}
-        Intent intent = new Intent(
-                Intent.ACTION_OPEN_DOCUMENT_TREE
-        );
-
-        intent.addFlags(
-                Intent.FLAG_GRANT_READ_URI_PERMISSION |
-                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION |
-                        Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
-        );
-
-        try{startActivityForResult(intent, IMPORT_FOLDER);}
-        catch(ActivityNotFoundException e){message("No folder picker available.");}
-    }
+    private void importFolder(){accessDeviceStorage();}
     @Override public void onCreate(Bundle state){
         super.onCreate(state);setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC);
         uiPrefs=getSharedPreferences("lavender_ui_settings",MODE_PRIVATE);
@@ -110,7 +94,7 @@ public class MainActivity extends Activity {
         state.putBoolean("recentAdded",recentAdded);
     }
     @Override public void onConfigurationChanged(android.content.res.Configuration c){super.onConfigurationChanged(c);refresh();}
-    @Override protected void onDestroy(){handler.removeCallbacksAndMessages(null);if(player!=null)player.removeListener(serviceListener);if(bound)unbindService(connection);io.shutdownNow();super.onDestroy();}
+    @Override protected void onDestroy(){closeImporter();handler.removeCallbacksAndMessages(null);if(player!=null)player.removeListener(serviceListener);if(bound)unbindService(connection);io.shutdownNow();super.onDestroy();}
     private int dp(float v){return (int)(getResources().getDisplayMetrics().density*v+.5f);}
     private LinearLayout.LayoutParams lp(int w,int h){return new LinearLayout.LayoutParams(w<0?w:dp(w),h<0?h:dp(h));}
     private LinearLayout.LayoutParams weight(float w,int h){return new LinearLayout.LayoutParams(0,h<0?h:dp(h),w);}
@@ -1027,7 +1011,7 @@ public class MainActivity extends Activity {
 
         LinearLayout library=settingsSection("Music library");
         settingAction(library,"plus","Add audio files","Choose songs from your device",null,this::importFiles);
-        settingAction(library,"folder","Add folders","Import music from selected folders",null,this::importFolder);
+        settingAction(library,"folder","Add folders","Device & SD card folders",null,this::importFolder);
         settingAction(library,"music","View library","Browse your offline collection",count()+" tracks",()->setTab("Library"));
         settingAction(library,"repeat","Refresh music tags","Read composers, genres and album artists again",
                 player!=null&&player.scanningLibraryTags()?"Scanning":null,()->{
@@ -1354,203 +1338,288 @@ public class MainActivity extends Activity {
                 .setMessage(player==null?"No track selected.":player.sourceDetails())
                 .setPositiveButton("Close",null).show();
     }
-    private void importFiles(){
-        if(importing){message("Import already in progress.");return;}
-        Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.addCategory(Intent.CATEGORY_OPENABLE);i.setType("audio/*");i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-        try{startActivityForResult(i,IMPORT);}catch(Exception e){message("No file picker available.");}
+    private static final int IMPORT_STORAGE_PERMISSION=183;
+    private final ExecutorService importIo=Executors.newSingleThreadExecutor();
+    private MusicFolderImport folderImporter;
+    private MusicFolderImport.Job activeImport;
+    private ImportPanel importPanel;
+    private MusicFolderImport importer(){
+        if(folderImporter==null)folderImporter=new MusicFolderImport(this);
+        return folderImporter;
     }
 
+    private void importFiles(){
+        if(importing){message("Import already in progress.");return;}
+        Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);i.setType("audio/*");i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try{startActivityForResult(i,IMPORT);}catch(Exception e){message("The file picker is unavailable.");}
+    }
+    private void openMusicPermissions(){
+        try{startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+getPackageName())));}
+        catch(Exception ignored){}
+    }
+    private void storageProblem(String reason){
+        if(isFinishing()||isDestroyed())return;
+        new AlertDialog.Builder(this).setTitle("Storage unavailable")
+                .setMessage(reason+"\n\nCheck that storage is mounted and music access is allowed.")
+                .setPositiveButton("Try again",(d,w)->accessDeviceStorage())
+                .setNeutralButton("App permissions",(d,w)->openMusicPermissions())
+                .setNegativeButton("Cancel",null).show();
+    }
+    private void accessDeviceStorage(){
+        if(importing){message("Import already in progress.");return;}
+        if(player==null){message("Library is still loading.");return;}
+        String permission=Build.VERSION.SDK_INT>=33?android.Manifest.permission.READ_MEDIA_AUDIO:android.Manifest.permission.READ_EXTERNAL_STORAGE;
+        if(checkSelfPermission(permission)!=android.content.pm.PackageManager.PERMISSION_GRANTED){
+            requestPermissions(new String[]{permission},IMPORT_STORAGE_PERMISSION);return;
+        }
+        showDeviceRoots();
+    }
+    @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] results){
+        super.onRequestPermissionsResult(request,permissions,results);
+        if(request!=IMPORT_STORAGE_PERMISSION)return;
+        if(results.length>0&&results[0]==android.content.pm.PackageManager.PERMISSION_GRANTED)showDeviceRoots();
+        else new AlertDialog.Builder(this).setTitle("Audio access not granted")
+                .setMessage("Allow music access in app permissions to browse device and SD card folders.")
+                .setPositiveButton("App permissions",(d,w)->openMusicPermissions())
+                .setNegativeButton("Cancel",null).show();
+    }
 
     @Override protected void onActivityResult(int r,int result,Intent data){
         super.onActivityResult(r,result,data);
         if(result!=RESULT_OK||data==null)return;
-        if(r==IMPORT_FOLDER){
-            Uri treeUri=data.getData();
-            if(treeUri!=null)openMultiFolderPicker(treeUri,data.getFlags());
-            return;
+        if(r!=IMPORT)return;
+        LinkedHashSet<Uri> uris=new LinkedHashSet<>();if(data.getData()!=null)uris.add(data.getData());
+        if(data.getClipData()!=null)for(int i=0;i<data.getClipData().getItemCount();i++){
+            Uri u=data.getClipData().getItemAt(i).getUri();if(u!=null)uris.add(u);
         }
-        if(r!=IMPORT)return;ArrayList<Uri> uris=new ArrayList<>();if(data.getClipData()!=null){ClipData clip=data.getClipData();for(int i=0;i<clip.getItemCount();i++)uris.add(clip.getItemAt(i).getUri());}else if(data.getData()!=null)uris.add(data.getData());if(uris.isEmpty())return;
-        for(Uri u:uris)try{getContentResolver().takePersistableUriPermission(u,Intent.FLAG_GRANT_READ_URI_PERMISSION);}catch(Exception ignored){}
-        importing=true;message("Importing "+uris.size()+" audio file"+(uris.size()==1?"":"s")+"…");
-        io.execute(()->{ArrayList<Track> resultTracks=new ArrayList<>();for(Uri u:uris){try{resultTracks.add(parseTrack(u));}catch(Exception ignored){}}runOnUiThread(()->{importing=false;if(isFinishing()||player==null)return;int before=player.tracks.size();player.addTracks(resultTracks);int added=player.tracks.size()-before;message(added>0?added+" track"+(added==1?"":"s")+" imported.":"No new audio files were added.");setTab("Library");});});
-    }
-    private static final class FolderChoice {
-        final String id;
-        final String name;
-        FolderChoice(String id,String name){this.id=id;this.name=name;}
-    }
-
-    // Android grants access to one parent tree. Haze then offers multi-selection
-    // of that parent's immediate subfolders; selected folders are scanned recursively.
-    private void openMultiFolderPicker(Uri treeUri,int flags){
-        if(importing){message("Import already in progress.");return;}
-        if(player==null){message("Library is still loading. Try again.");return;}
-        try{
-            int readFlag=flags&Intent.FLAG_GRANT_READ_URI_PERMISSION;
-            if(readFlag!=0)getContentResolver().takePersistableUriPermission(treeUri,readFlag);
-        }catch(SecurityException ignored){
-            message("Folder access may need to be granted again after restarting.");
-        }
-        final String rootId;
-        try{rootId=DocumentsContract.getTreeDocumentId(treeUri);}
-        catch(Exception e){message("This folder could not be opened.");return;}
-        importing=true;
-        io.execute(()->{
-            ArrayList<FolderChoice> folders=new ArrayList<>();
-            boolean failed=false;
-            Uri children=DocumentsContract.buildChildDocumentsUriUsingTree(treeUri,rootId);
-            String[] columns={
-                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                    DocumentsContract.Document.COLUMN_MIME_TYPE
-            };
-            try(Cursor c=getContentResolver().query(children,columns,null,null,null)){
-                if(c==null)failed=true;
-                else while(c.moveToNext()){
-                    String id=c.getString(0);
-                    String name=c.getString(1);
-                    String mime=c.getString(2);
-                    if(id!=null&&DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)){
-                        folders.add(new FolderChoice(id,name==null||name.isEmpty()?"Unnamed folder":name));
-                    }
-                }
-            }catch(Exception e){failed=true;}
-            Collections.sort(folders,(a,b)->a.name.compareToIgnoreCase(b.name));
-            final boolean unavailable=failed;
-            runOnUiThread(()->{
-                importing=false;
-                if(isFinishing()||isDestroyed()||player==null)return;
-                if(unavailable){message("Could not read the selected directory.");return;}
-                if(folders.isEmpty()){
-                    // A leaf directory needs no additional folder-selection step.
-                    scanSelectedFolders(treeUri,Collections.singletonList(rootId));
-                }else showFolderChoices(treeUri,rootId,folders);
-            });
+        if(uris.isEmpty())return;
+        startImport(out->{
+            for(Uri uri:uris){
+                out.job.check();
+                if(!"file".equals(uri.getScheme())&&!importer().persist(uri)){out.error();continue;}
+                out.add(importer().picked(uri));
+            }
         });
     }
+    private interface Lookup<T>{T read(MusicFolderImport.Job job)throws Exception;}
+    private interface LookupResult<T>{void show(T value);}
 
-    private void showFolderChoices(Uri treeUri,String rootId,ArrayList<FolderChoice> folders){
-        String[] labels=new String[folders.size()+1];
-        labels[0]="Select all subfolders";
-        for(int i=0;i<folders.size();i++)labels[i+1]=folders.get(i).name;
-        boolean[] checked=new boolean[labels.length];
-        AlertDialog dialog=new AlertDialog.Builder(this)
-                .setTitle("Select music folders")
-                .setMultiChoiceItems(labels,checked,(d,which,on)->{
-                    AlertDialog chooser=(AlertDialog)d;
-                    checked[which]=on;
-                    if(which==0){
-                        for(int i=1;i<checked.length;i++){
-                            checked[i]=on;
-                            chooser.getListView().setItemChecked(i,on);
-                        }
-                    }else{
-                        boolean all=true;
-                        for(int i=1;i<checked.length;i++)all&=checked[i];
-                        checked[0]=all;
-                        chooser.getListView().setItemChecked(0,all);
-                    }
-                    int count=0;
-                    for(int i=1;i<checked.length;i++)if(checked[i])count++;
-                    chooser.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(count>0);
-                    chooser.getButton(AlertDialog.BUTTON_POSITIVE).setText(
-                            count>0?"Import ("+count+")":"Import selected"
-                    );
-                })
-                .setPositiveButton("Import selected",(d,w)->{
-                    ArrayList<String> selected=new ArrayList<>();
-                    for(int i=1;i<checked.length;i++)if(checked[i])selected.add(folders.get(i-1).id);
-                    if(!selected.isEmpty())scanSelectedFolders(treeUri,selected);
-                })
-                // Includes any files in the parent itself and every descendant.
-                .setNeutralButton("Whole parent",(d,w)->
-                        scanSelectedFolders(treeUri,Collections.singletonList(rootId)))
-                .setNegativeButton("Cancel",null)
-                .create();
-        dialog.show();
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
-    }
-
-    private void scanSelectedFolders(Uri treeUri,List<String> selectedIds){
-        if(importing){message("Import already in progress.");return;}
-        if(player==null||selectedIds.isEmpty())return;
-        HashSet<String> known=new HashSet<>();
-        for(Track t:player.tracks)known.add(documentKey(t.getUri()));
-        ArrayList<String> roots=new ArrayList<>(selectedIds);
-        importing=true;
-        message("Scanning selected folders and subfolders…");
-        io.execute(()->{
-            ArrayList<Track> additions=new ArrayList<>();
-            HashSet<String> visited=new HashSet<>();
-            ArrayDeque<String> pending=new ArrayDeque<>();
-            pending.addAll(roots);
-            int unreadable=0;
-            String[] columns={
-                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                    DocumentsContract.Document.COLUMN_MIME_TYPE
-            };
-            while(!pending.isEmpty()&&!Thread.currentThread().isInterrupted()){
-                String currentId=pending.removeFirst();
-                if(!visited.add(currentId))continue;
-                try{
-                    Uri children=DocumentsContract.buildChildDocumentsUriUsingTree(treeUri,currentId);
-                    try(Cursor c=getContentResolver().query(children,columns,null,null,null)){
-                        if(c==null){unreadable++;continue;}
-                        while(c.moveToNext()&&!Thread.currentThread().isInterrupted()){
-                            String id=c.getString(0);
-                            String name=c.getString(1);
-                            String mime=c.getString(2);
-                            if(id==null)continue;
-                            if(DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)){
-                                if(!visited.contains(id))pending.addLast(id);
-                            }else if(isAudioFile(name,mime)){
-                                Uri file=DocumentsContract.buildDocumentUriUsingTree(treeUri,id);
-                                if(known.add(documentKey(file))){
-                                    try{additions.add(parseTrack(file));}
-                                    catch(Exception e){unreadable++;}
-                                }
-                            }
-                        }
-                    }
-                }catch(Exception e){unreadable++;}
-            }
-            final int skipped=unreadable;
-            runOnUiThread(()->{
-                importing=false;
-                if(isFinishing()||isDestroyed()||player==null)return;
-                int before=player.tracks.size();
-                player.addTracks(additions);
-                int added=player.tracks.size()-before;
-                String status=added>0?added+" new track"+(added==1?"":"s")+" imported.":"No new audio files found.";
-                if(skipped>0)status+=" Some folders or files could not be read.";
-                message(status);
-                setTab("Library");
-            });
+    private <T> void lookupFolders(String phase,Lookup<T> lookup,LookupResult<T> success,Runnable failure){
+        MusicFolderImport.Job job=beginImport(phase);
+        if(job==null)return;
+        importIo.execute(()->{
+            try{
+                T result=lookup.read(job);job.check();
+                handler.post(()->{if(endImport(job))success.show(result);});
+            }catch(java.util.concurrent.CancellationException|android.os.OperationCanceledException ignored){}
+            catch(Exception e){handler.post(()->{if(endImport(job))failure.run();});}
         });
     }
-
-    private String documentKey(Uri uri){
-        try{
-            if(DocumentsContract.isDocumentUri(this,uri)){
-                return uri.getAuthority()+"|"+DocumentsContract.getDocumentId(uri);
+    private void showDeviceRoots(){
+        lookupFolders("Detecting storage",job->importer().locations(),roots->{
+            if(roots.isEmpty()){storageProblem("No accessible storage volumes were detected.");return;}
+            String[] labels=new String[roots.size()];
+            for(int i=0;i<labels.length;i++)labels[i]=roots.get(i).name;
+            new AlertDialog.Builder(this).setTitle("Device & SD card folders")
+                    .setItems(labels,(d,i)->showDeviceDirectory(roots.get(i),roots.get(i).root))
+                    .setNegativeButton("Cancel",null).show();
+        },()->storageProblem("Could not detect storage volumes."));
+    }
+    private void showDeviceDirectory(MusicFolderImport.Location location,java.io.File directory){
+        lookupFolders("Opening "+directory.getName(),job->importer().subfolders(location.root,directory,job),folders->{
+            LinearLayout contents=column();contents.setPadding(dp(18),dp(4),dp(18),dp(8));
+            TextView path=text(location.name+"\n"+directory.getAbsolutePath(),12,MUTED,false);
+            path.setMaxLines(3);path.setEllipsize(TextUtils.TruncateAt.MIDDLE);contents.addView(path,lp(-1,-2));
+            space(contents,10);
+            TextView hint=text("Tap a folder name to open it. Tick folders to select several at once.",12,MUTED,false);
+            contents.addView(hint,lp(-1,-2));space(contents,8);
+            ArrayList<CheckBox> checks=new ArrayList<>();
+            ScrollView list=new ScrollView(this);LinearLayout rows=column();list.setFillViewport(false);list.addView(rows);
+            if(folders.isEmpty()){TextView empty=text("No subfolders. Import this folder to scan its audio files.",13,TEXT,false);rows.addView(empty,lp(-1,-2));}
+            CheckBox all=new CheckBox(this);all.setText("Select all subfolders");all.setTextColor(TEXT);
+            all.setButtonTintList(android.content.res.ColorStateList.valueOf(SOFT));
+            if(!folders.isEmpty())rows.addView(all,lp(-1,-2));
+            final AlertDialog[] holder={null};
+            final boolean[] bulk={false};
+            Runnable update=()->{
+                int count=0;for(CheckBox c:checks)if(c.isChecked())count++;
+                if(holder[0]!=null){Button positive=holder[0].getButton(AlertDialog.BUTTON_POSITIVE);if(positive!=null){
+                    positive.setEnabled(count>0);positive.setText(count==0?"Import selected":"Import ("+count+")");}}
+                if(!bulk[0]){bulk[0]=true;all.setChecked(!checks.isEmpty()&&count==checks.size());bulk[0]=false;}
+            };
+            for(java.io.File f:folders){
+                LinearLayout item=row();item.setPadding(0,dp(5),0,dp(5));
+                CheckBox checkbox=new CheckBox(this);checkbox.setButtonTintList(android.content.res.ColorStateList.valueOf(SOFT));
+                checkbox.setContentDescription("Select "+f.getName());checks.add(checkbox);item.addView(checkbox,lp(-2,48));
+                LinearLayout open=row();open.setGravity(Gravity.CENTER_VERTICAL);
+                open.addView(new Glyph("folder",SOFT),lp(20,20));gap(open,9);
+                TextView label=text(f.getName(),14,TEXT,true);label.setMaxLines(2);
+                open.addView(label,weight(1,-2));open.addView(new Glyph("chevron",MUTED),lp(18,18));
+                item.addView(open,weight(1,48));click(open,()->{if(holder[0]!=null)holder[0].dismiss();showDeviceDirectory(location,f);},"Open "+f.getName());
+                checkbox.setOnCheckedChangeListener((b,on)->{if(!bulk[0])update.run();});
+                rows.addView(item,lp(-1,-2));
             }
-        }catch(Exception ignored){}
-        return uri.toString();
+            all.setOnCheckedChangeListener((b,on)->{
+                if(bulk[0])return;bulk[0]=true;for(CheckBox c:checks)c.setChecked(on);bulk[0]=false;update.run();
+            });
+            contents.addView(list,lp(-1,Math.min(Math.min(dp(320),Math.max(dp(100),getResources().getDisplayMetrics().heightPixels/3)),dp(Math.max(74,(folders.size()+1)*52)))));
+            AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Choose music folder")
+                    .setView(contents)
+                    .setPositiveButton("Import selected",(d,w)->{
+                        ArrayList<java.io.File> selected=new ArrayList<>();
+                        for(int i=0;i<checks.size();i++)if(checks.get(i).isChecked())selected.add(folders.get(i));
+                        if(!selected.isEmpty())startImport(out->importer().discoverFiles(location.root,selected,out));
+                    })
+                    .setNeutralButton("Import folder",(d,w)->startImport(out->importer().discoverFiles(location.root,Collections.singletonList(directory),out)))
+                    .setNegativeButton("Back",(d,w)->{
+                        if(directory.equals(location.root)||directory.getParentFile()==null)showDeviceRoots();else showDeviceDirectory(location,directory.getParentFile());
+                    }).create();
+            holder[0]=dialog;dialog.show();update.run();
+        },()->new AlertDialog.Builder(this).setTitle("Folder cannot be read")
+                .setMessage("Check that storage is mounted and the app has music access, or choose another accessible folder.")
+                .setPositiveButton("Browse storage",(d,w)->showDeviceRoots())
+                .setNeutralButton("App permissions",(d,w)->openMusicPermissions())
+                .setNegativeButton("Cancel",null).show());
     }
 
-    private boolean isAudioFile(String name,String mime){
-        if(mime!=null&&mime.toLowerCase(Locale.ROOT).startsWith("audio/"))return true;
-        if(name==null)return false;
-        return name.toLowerCase(Locale.ROOT).matches(".*\\.(mp3|flac|wav|m4a|aac|ogg|opus|aif|aiff|alac|wma|amr|ape|mp2)$");
+    private MusicFolderImport.Job beginImport(String phase){
+        if(importing){message("Import already in progress.");return null;}
+        if(player==null){message("Library is still loading.");return null;}
+        importing=true;MusicFolderImport.Job job=new MusicFolderImport.Job();activeImport=job;
+        importPanel=new ImportPanel(job,phase);importPanel.show();return job;
+    }
+    private boolean endImport(MusicFolderImport.Job job){
+        if(job!=activeImport||job.cancelled||isFinishing()||isDestroyed())return false;
+        activeImport=null;importing=false;
+        if(importPanel!=null){importPanel.dismiss();importPanel=null;}
+        return true;
+    }
+    private void cancelImport(MusicFolderImport.Job job){
+        if(job!=activeImport)return;job.cancel();activeImport=null;importing=false;
+        if(importPanel!=null){importPanel.dismiss();importPanel=null;}
+        if(!isFinishing()&&!isDestroyed())message("Import cancelled. No new tracks added.");
+    }
+    private void closeImporter(){
+        if(activeImport!=null){activeImport.cancel();activeImport=null;}
+        if(importPanel!=null){importPanel.dismiss();importPanel=null;}
+        importing=false;importIo.shutdownNow();
+    }
+    private void startImport(MusicFolderImport.Discovery discovery){
+        MusicFolderImport.Job job=beginImport("Preparing music import");if(job==null)return;
+        ArrayList<Uri> existing=new ArrayList<>();for(Track t:player.tracks)existing.add(t.getUri());
+        importIo.execute(()->{
+            try{
+                MusicFolderImport.Result result=importer().run(job,existing,discovery,snapshot->handler.post(()->{
+                    if(activeImport==job&&importPanel!=null)importPanel.update(snapshot);
+                }));
+                job.check();handler.post(()->{
+                    if(activeImport!=job||job.cancelled||isFinishing()||isDestroyed())return;
+                    if(player==null){endImport(job);message("Library disconnected; try again.");return;}
+                    int before=player.tracks.size();player.addTracks(result.tracks);
+                    int added=player.tracks.size()-before;
+                    if(!endImport(job))return;
+                    if(added>0)setTab("Library");
+                    showImportResult(result,added);
+                });
+            }catch(java.util.concurrent.CancellationException|android.os.OperationCanceledException ignored){}
+            catch(Exception e){handler.post(()->{if(endImport(job))storageProblem("The import could not finish. No new tracks added.");});}
+        });
+    }
+    private void showImportResult(MusicFolderImport.Result result,int added){
+        String status=added>0?added+" new track"+(added==1?"":"s")+" added to your library.":result.found>0?"No new tracks were added.":"No audio files were found.";
+        String detail=status+"\n\nFolders scanned: "+result.folders+"\nAudio files found: "+result.found+"\nAlready in library / duplicates: "+result.duplicates+"\nUnreadable files or folders: "+result.errors;
+        if(result.metadataUnavailable>0)detail+="\nMetadata unavailable: "+result.metadataUnavailable+" (filename used)";
+        if(!result.reason.isEmpty())detail+="\n"+result.reason;
+        if(result.errors>0)detail+="\n\nCheck that the SD card is mounted and the app has music permission.";
+        AlertDialog.Builder b=new AlertDialog.Builder(this).setTitle(added>0?"Import complete":"Import finished")
+                .setMessage(detail).setPositiveButton("Done",null);
+        if(added==0&&result.duplicates==0)b.setNeutralButton("Browse folders",(d,w)->accessDeviceStorage());
+        b.show();
     }
 
-    private Track parseTrack(Uri u){
-        String title="Unknown track",artist="Unknown artist",album="Local collection",format="Audio";long duration=0;Track.Tags tags=null;
-        try(Cursor c=getContentResolver().query(u,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){if(c!=null&&c.moveToFirst()){String file=c.getString(0);if(file!=null){int dot=file.lastIndexOf('.');if(dot>0){format=file.substring(dot+1).toUpperCase(Locale.ROOT);file=file.substring(0,dot);}int sep=file.indexOf(" - ");if(sep>0){artist=file.substring(0,sep);title=file.substring(sep+3);}else title=file;}}}catch(Exception ignored){}
-        MediaMetadataRetriever m=new MediaMetadataRetriever();try{m.setDataSource(this,u);tags=Track.readTags(m);String a=m.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE),b=m.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST),c=m.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM),d=m.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);if(a!=null&&!a.trim().isEmpty())title=a;if(b!=null&&!b.trim().isEmpty())artist=b;if(c!=null&&!c.trim().isEmpty())album=c;if(d!=null)duration=Long.parseLong(d);}catch(Exception ignored){}finally{try{m.release();}catch(Exception ignored){}}
-        Track track=new Track(u.toString(),title,artist,album,format,duration,false);if(tags!=null)track.applyTags(tags);return track;
+    // Animated folder / music graphic and real scan counters, matching the current color palette.
+    private final class ImportPanel {
+        final Dialog dialog;
+        final TextView phase,current,percentage,folders,found,added,skipped;
+        final ProgressBar bar;
+        final ScanGraphic graphic;
+        ImportPanel(MusicFolderImport.Job job,String initial){
+            dialog=new Dialog(MainActivity.this);
+            dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+            LinearLayout panel=column();panel.setPadding(dp(22),dp(21),dp(22),dp(18));
+            panel.setBackground(bordered(PANEL,24,LINE));
+
+            graphic=new ScanGraphic();boolean shortScreen=getResources().getDisplayMetrics().heightPixels<dp(540);LinearLayout.LayoutParams art=lp(shortScreen?74:114,shortScreen?74:114);art.gravity=Gravity.CENTER_HORIZONTAL;panel.addView(graphic,art);
+            space(panel,10);
+            TextView title=text("Music import",23,TEXT,true);title.setGravity(Gravity.CENTER);panel.addView(title,lp(-1,-2));
+            space(panel,5);phase=text(initial,14,SOFT,true);phase.setGravity(Gravity.CENTER);panel.addView(phase,lp(-1,-2));
+            space(panel,10);current=text("Checking storage…",12,MUTED,false);current.setGravity(Gravity.CENTER);current.setSingleLine(true);current.setEllipsize(TextUtils.TruncateAt.MIDDLE);panel.addView(current,lp(-1,-2));
+            space(panel,16);
+            bar=new ProgressBar(MainActivity.this,null,android.R.attr.progressBarStyleHorizontal);
+            bar.setIndeterminate(true);bar.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(SOFT));
+            bar.setProgressTintList(android.content.res.ColorStateList.valueOf(SOFT));bar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(LINE));
+            bar.setMax(100);panel.addView(bar,lp(-1,7));
+            space(panel,7);percentage=text("Discovering files…",11,MUTED,true);percentage.setGravity(Gravity.CENTER);panel.addView(percentage,lp(-1,-2));
+            space(panel,15);
+            LinearLayout stats1=row();folders=metric(stats1,"Folders");gap(stats1,8);found=metric(stats1,"Audio found");panel.addView(stats1,lp(-1,-2));
+            space(panel,8);
+            LinearLayout stats2=row();added=metric(stats2,"Ready to add");gap(stats2,8);skipped=metric(stats2,"Skipped");panel.addView(stats2,lp(-1,-2));
+            space(panel,17);
+            TextView cancel=text("Cancel import",14,SOFT,true);cancel.setGravity(Gravity.CENTER);
+            cancel.setBackground(bordered(CARD,13,LINE));cancel.setPadding(dp(12),dp(12),dp(12),dp(12));
+            click(cancel,()->cancelImport(job),"Cancel import");panel.addView(cancel,lp(-1,48));
+            ScrollView panelScroll=new ScrollView(MainActivity.this);
+            panelScroll.setFillViewport(false);panelScroll.setVerticalScrollBarEnabled(false);
+            panelScroll.addView(panel,new ScrollView.LayoutParams(-1,-2));
+            dialog.setContentView(panelScroll);dialog.setCanceledOnTouchOutside(false);
+            dialog.setOnCancelListener(d->cancelImport(job));
+        }
+        TextView metric(LinearLayout group,String label){
+            LinearLayout cell=column();cell.setGravity(Gravity.CENTER);cell.setPadding(dp(6),dp(10),dp(6),dp(10));
+            cell.setBackground(bordered(CARD,12,LINE));TextView number=text("0",20,TEXT,true);number.setGravity(Gravity.CENTER);
+            cell.addView(number,lp(-1,-2));space(cell,4);TextView caption=text(label,11,MUTED,false);caption.setGravity(Gravity.CENTER);cell.addView(caption,lp(-1,-2));
+            group.addView(cell,weight(1,-2));return number;
+        }
+        void show(){
+            dialog.show();
+            Window window=dialog.getWindow();if(window!=null){window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+                window.setLayout(Math.max(dp(180),Math.min(getResources().getDisplayMetrics().widthPixels-dp(24),dp(360))),getResources().getDisplayMetrics().heightPixels<dp(520)?Math.max(dp(180),getResources().getDisplayMetrics().heightPixels-dp(70)):-2);}
+        }
+        void update(MusicFolderImport.Snapshot s){
+            phase.setText(s.phase);current.setText(s.current);
+            folders.setText(String.valueOf(s.folders));found.setText(String.valueOf(s.found));added.setText(String.valueOf(s.added));skipped.setText(String.valueOf(s.duplicates+s.errors));
+            if(s.determinate){
+                int percent=s.found<=0?100:(int)Math.min(100,(long)s.processed*100/s.found);
+                if(bar.isIndeterminate())bar.setIndeterminate(false);bar.setProgress(percent);
+                percentage.setText(s.processed+" / "+s.found+" files checked · "+percent+"%");graphic.progress=percent/100f;
+            }else{if(!bar.isIndeterminate())bar.setIndeterminate(true);percentage.setText("Discovering files…");graphic.progress=-1;}
+            graphic.invalidate();
+        }
+        void dismiss(){if(dialog.isShowing())dialog.dismiss();}
     }
+    private final class ScanGraphic extends View {
+        final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+        float progress=-1;
+        ScanGraphic(){super(MainActivity.this);setContentDescription("Folder scanning animation");}
+        @Override protected void onDraw(Canvas canvas){
+            super.onDraw(canvas);float size=Math.min(getWidth(),getHeight());
+            canvas.save();canvas.translate((getWidth()-size)/2,(getHeight()-size)/2);canvas.scale(size/120f,size/120f);
+            paint.setStyle(Paint.Style.FILL);paint.setColor(CARD);canvas.drawCircle(60,60,48,paint);
+            paint.setColor(LINE);paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(2.5f);
+            canvas.drawCircle(60,60,53,paint);paint.setColor(SOFT);paint.setStrokeWidth(4.2f);paint.setStrokeCap(Paint.Cap.ROUND);
+            float start=(SystemClock.uptimeMillis()%1600)/1600f*360-90;
+            canvas.drawArc(new RectF(7,7,113,113),progress<0?start:-90,progress<0?86:360*progress,false,paint);
+            paint.setColor(LAV);paint.setStyle(Paint.Style.FILL);canvas.drawCircle(60,60,36,paint);
+            paint.setColor(ON_ACCENT);paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(3);paint.setStrokeJoin(Paint.Join.ROUND);
+            Path folder=new Path();folder.moveTo(35,48);folder.lineTo(49,48);folder.lineTo(55,54);folder.lineTo(84,54);folder.lineTo(84,78);folder.lineTo(35,78);folder.close();canvas.drawPath(folder,paint);
+            paint.setStyle(Paint.Style.FILL);canvas.drawOval(new RectF(50,66,60,74),paint);canvas.drawOval(new RectF(65,62,75,70),paint);
+            paint.setStyle(Paint.Style.STROKE);canvas.drawLine(59,69,59,56,paint);canvas.drawLine(74,65,74,52,paint);canvas.drawLine(59,57,74,52,paint);
+            canvas.restore();if(progress<0&&isShown())postInvalidateDelayed(32);
+        }
+    }
+
     private void requestArtwork(){Track t=current();if(t==null){artRequested="";return;}if(t.uri.equals(artRequested)||t.uri.equals(player.artUri()))return;final String uri=t.uri;artRequested=uri;io.execute(()->{Bitmap bitmap=null;MediaMetadataRetriever m=new MediaMetadataRetriever();try{m.setDataSource(this,Uri.parse(uri));byte[] bytes=m.getEmbeddedPicture();if(bytes!=null&&bytes.length>0){BitmapFactory.Options o=new BitmapFactory.Options();o.inJustDecodeBounds=true;BitmapFactory.decodeByteArray(bytes,0,bytes.length,o);int sample=1;while(o.outWidth/sample>900||o.outHeight/sample>900)sample*=2;o.inJustDecodeBounds=false;o.inSampleSize=sample;bitmap=BitmapFactory.decodeByteArray(bytes,0,bytes.length,o);}}catch(Exception ignored){}finally{try{m.release();}catch(Exception ignored){}}Bitmap art=bitmap;runOnUiThread(()->{if(!isFinishing()&&player!=null)player.setArtwork(uri,art);});});}
 
     private class Art extends View {
