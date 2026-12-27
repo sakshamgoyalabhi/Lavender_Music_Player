@@ -37,9 +37,4 @@ It selects API 36 stubs when installed, otherwise the newest available platform.
 ## Verification
 The supplied APK was successfully compiled, zip-aligned and verified using Android SDK Build Tools 36.0.0 with the available Android 37 platform stubs, targeting API 36. Device/emulator runtime playback and UI rendering have not been verified; test on a real phone before distribution. Equalizer behavior and codec availability vary by device.
 # Lavender_Music_Player
-# Lavender_Music_Player
-# Lavender_Music_Player
-# Lavender_Music_Player
-# Lavender_Music_Player
-# Lavender_Music_Player
-# Lavender_Music_Player
+
