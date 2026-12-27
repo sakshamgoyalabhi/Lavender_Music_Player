@@ -2,6 +2,15 @@
 
 Native Android local music player, created from the Haze web design. It uses Java and Android platform APIs without third-party SDKs or network permission.
 
+## App Screenshots
+
+<p align="center">
+  <img src="./Lavender%20Music%20Home.jpg" width="200">
+  <img src="./Lavender%20Music%20lab.jpg" width="200">
+  <img src="./Lavender%20Music%20Fav.jpg" width="200">
+  <img src="./Lavender%20Music%20Setting.jpg" width="200">
+</p>
+
 ## Features
 
 - Dark Smoky Lavender interface with original generated-by-code artwork, and embedded album art when present.
@@ -46,10 +55,5 @@ The supplied APK was successfully compiled, zip-aligned and verified using Andro
 
 # Lavender\_Music\_Player
 
-# \[Home Screen\](./Lavender Music Home.jpg)
 
-\[Lab\](./Lavender Music lab.jpg)
 
-\[Fav\](./Lavender Music Fav.jpg)
-
-\[Settings\](./Lavender Music Setting.jpg)
