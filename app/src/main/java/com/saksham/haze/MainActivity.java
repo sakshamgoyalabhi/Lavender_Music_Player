@@ -277,9 +277,11 @@ public class MainActivity extends Activity {
         int logoSize=isLandscapePlayer()?32:39;
         mark.addView(logo,lp(logoSize,logoSize));brand.addView(mark,lp(logoSize,logoSize));gap(brand,10);
         LinearLayout words=column();words.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title=heading("Settings".equals(tab)?"Settings":"Lavender Music",isLandscapePlayer()?18:22);
+        boolean compactTitle=hasBackgroundImportNotice()&&getResources().getDisplayMetrics().widthPixels<dp(370);
+        TextView title=heading("Settings".equals(tab)?"Settings":"Lavender Music",isLandscapePlayer()||compactTitle?18:22);
         title.setSingleLine(true);title.setEllipsize(TextUtils.TruncateAt.END);words.addView(title,lp(-1,-2));
         brand.addView(words,weight(1,-1));header.addView(brand,new LinearLayout.LayoutParams(0,-1,1));
+        appendImportIndicator();
         Track t=current();
         if("Home".equals(tab)&&t!=null)header.addView(iconButton("more",SOFT,40,"Track options",()->showTrackActions(t,null),false),lp(42,42));
     }
@@ -458,7 +460,7 @@ public class MainActivity extends Activity {
     private void renderLibraryOverview(){
         label(body,"Music library",count()+" tracks in your collection");space(body,17);
         if(player!=null&&player.scanningLibraryTags()){
-            body.addView(text("Reading music tags…",12,SOFT,false),lp(-1,-2));space(body,10);
+            body.addView(text(player.tagScanStatus(),12,SOFT,false),lp(-1,-2));space(body,10);
         }
         for(int i=0;i<LIBRARY_SECTIONS.length;i+=3){
             LinearLayout line=row();
@@ -530,7 +532,7 @@ public class MainActivity extends Activity {
             if("Playlists".equals(section)){body.addView(button("Add tracks","plus",false,()->addTracksDialog(selected.title)),lp(-1,-2));space(body,12);}
         }
         if(player!=null&&player.scanningLibraryTags()&&isGrouped(section)&&!"Playlists".equals(section)){
-            body.addView(text("Reading music tags in the background…",12,SOFT,false),lp(-1,-2));space(body,8);
+            body.addView(text(player.tagScanStatus(),12,SOFT,false),lp(-1,-2));space(body,8);
         }
         LinearLayout searchBar=row();searchBar.setPadding(dp(12),0,dp(12),0);searchBar.setBackground(bordered(PANEL,11,LINE));
         searchBar.addView(new Glyph("search",MUTED),lp(19,19));gap(searchBar,8);
@@ -936,6 +938,208 @@ public class MainActivity extends Activity {
                 }).show();
     }
 
+    private interface SoundValue {void changed(int value);}
+    private String gainLabel(double db){return String.format(Locale.US,"%+.1f dB",db);}
+    private String freqLabel(double hz){return hz>=1000?String.format(Locale.US,"%.2f kHz",hz/1000):Math.round(hz)+" Hz";}
+    private void soundSlider(LinearLayout target,String name,int max,int progress,
+                             java.util.function.IntFunction<String> format,SoundValue setter){
+        LinearLayout line=row();
+        line.addView(text(name,14,TEXT,true),weight(1,-2));
+        TextView value=text(format.apply(progress),13,SOFT,true);
+        line.addView(value,lp(-2,-2));target.addView(line,lp(-1,-2));
+        SeekBar slider=new SeekBar(this);
+        slider.setMax(max);slider.setProgress(progress);
+        slider.setContentDescription(name);
+        slider.setProgressTintList(android.content.res.ColorStateList.valueOf(LAV));
+        slider.setThumbTintList(android.content.res.ColorStateList.valueOf(SOFT));
+        slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+            public void onProgressChanged(SeekBar bar,int p,boolean fromUser){
+                value.setText(format.apply(p));if(fromUser)setter.changed(p);
+            }
+            public void onStartTrackingTouch(SeekBar bar){}
+            public void onStopTrackingTouch(SeekBar bar){}
+        });
+        target.addView(slider,lp(-1,34));space(target,6);
+    }
+    private String soundName(int mode){
+        return mode==SoundDsp.EQ?"Equalizer":mode==SoundDsp.PEQ?"Parametric EQ (PEQ)":"MSEB-style sound tuning";
+    }
+    private void showSoundEditor(int mode){
+        if(player==null){message("Waiting for playback service.");return;}
+        if(mode!=SoundDsp.EQ&&!player.hiByDevice)return;
+        final SoundDsp.Config c=player.soundSettings();
+        final ScrollView sc=new ScrollView(this);sc.setFillViewport(true);
+        LinearLayout content=column();content.setPadding(dp(18),dp(14),dp(18),dp(15));
+        content.setBackgroundColor(PANEL);sc.addView(content);
+        String detail=mode==SoundDsp.EQ?"10-band graphic EQ · ±12 dB":
+                mode==SoundDsp.PEQ?"Five independent filters · bell and shelf":
+                        "Lavender's original tonal controls. Not HiBy's proprietary MSEB engine.";
+        content.addView(text(detail,13,MUTED,false),lp(-1,-2));space(content,12);
+        if(player.bitPerfectMode){
+            content.addView(text("Turn off bit-perfect mode in Settings to activate sound processing.",13,SOFT,true),lp(-1,-2));
+            space(content,10);
+        }
+        settingSwitch(content,"wave","Enable "+soundName(mode),null,c.on[mode],!player.bitPerfectMode,on->{
+            c.on[mode]=on;if(player!=null&&!player.updateSound(c)){c.on[mode]=false;message("Disable bit-perfect mode first.");}
+        });
+        space(content,10);
+        View graph=new View(this){
+            private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+            @Override protected void onDraw(Canvas canvas){
+                super.onDraw(canvas);
+                int width=getWidth(),height=getHeight();
+                float inset=dp(15),mid=height/2f,span=Math.max(1,width-2*inset);
+                paint.setColor(LINE);paint.setStrokeWidth(dp(1));
+                canvas.drawLine(inset,mid,width-inset,mid,paint);
+                double[] values=mode==SoundDsp.EQ?c.eq:mode==SoundDsp.PEQ?c.gain:c.tone;
+                float step=span/(values.length),limit=mode==SoundDsp.TONE?6:12;
+                for(int i=0;i<values.length;i++){
+                    float x=inset+(i+.5f)*step,dy=(float)(values[i]/limit)*(mid-dp(10));
+                    paint.setColor(LAV);canvas.drawRoundRect(x-step*.18f,Math.min(mid,mid-dy)-dp(1),x+step*.18f,Math.max(mid,mid-dy)+dp(1),dp(3),dp(3),paint);
+                    paint.setColor(SOFT);canvas.drawCircle(x,mid-dy,dp(3),paint);
+                }
+            }
+        };
+        graph.setContentDescription("Visual overview of individual filter gains");
+        graph.setBackground(bordered(CARD,12,LINE));content.addView(graph,lp(-1,82));space(content,12);
+        Runnable apply=()->{graph.invalidate();if(player!=null)player.updateSound(c);};
+        if(mode==SoundDsp.EQ){
+            final AlertDialog[] reference=new AlertDialog[1];
+            LinearLayout options=column();
+            options.setBackground(bordered(CARD,14,LINE));options.setPadding(dp(10),0,dp(10),0);
+            settingAction(options,"music","Equalizer preset","14 listening profiles",c.presetName(),()->{
+                new AlertDialog.Builder(this).setTitle("Choose equalizer preset")
+                        .setItems(SoundDsp.PRESET_NAMES,(dialog,which)->{
+                            c.preset(which);apply.run();
+                            if(reference[0]!=null)reference[0].dismiss();showSoundEditor(mode);
+                        }).setNegativeButton("Cancel",null).show();
+            });
+            settingAction(options,"wave","Additional effects","Tone, stereo, room & dynamics",
+                    c.extraCount()==0?"Off":c.extraCount()+" set",()->{
+                        if(reference[0]!=null)reference[0].dismiss();showExtraEffects();
+                    });
+            content.addView(options,lp(-1,-2));space(content,14);
+            content.addView(text("Frequency bands",15,TEXT,true));space(content,10);
+            for(int i=0;i<SoundDsp.EQ_HZ.length;i++){
+                final int k=i;int hz=SoundDsp.EQ_HZ[i];
+                soundSlider(content,hz>=1000?String.format(Locale.US,"%d kHz",hz/1000):hz+" Hz",48,(int)Math.round((c.eq[k]+12)*2),
+                        p->gainLabel(p/2.0-12),p->{c.eq[k]=p/2.0-12;apply.run();});
+            }
+            soundSlider(content,"Shared preamp",48,(int)Math.round((c.preamp+24)*2),
+                    p->gainLabel(p/2.0-24),p->{c.preamp=p/2.0-24;apply.run();});
+            content.addView(text("Automatic boost headroom is also applied. Preamp affects all enabled Lavender filters.",12,MUTED,false),lp(-1,-2));
+            reference[0]=soundDialog(mode,sc,c,apply);return;
+        }else if(mode==SoundDsp.PEQ){
+            for(int i=0;i<5;i++){
+                final int k=i;
+                LinearLayout band=column();band.setBackground(bordered(CARD,12,LINE));band.setPadding(dp(12),dp(12),dp(12),dp(7));content.addView(band,lp(-1,-2));
+                band.addView(text("Filter "+(i+1),15,TEXT,true));space(band,6);
+                Spinner type=new Spinner(this);
+                android.widget.ArrayAdapter<String> choices=new android.widget.ArrayAdapter<>(this,android.R.layout.simple_spinner_item,new String[]{"Bell / peaking","Low shelf","High shelf"});
+                choices.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);type.setAdapter(choices);type.setSelection(c.type[k]);band.addView(type,lp(-1,42));
+                TextView qNote=text("Q adjusts bell bandwidth; shelves have a fixed smooth slope.",11,MUTED,false);
+                type.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){
+                    public void onItemSelected(android.widget.AdapterView<?> parent,View view,int pos,long id){
+                        if(c.type[k]!=pos){c.type[k]=pos;apply.run();}
+                    }
+                    public void onNothingSelected(android.widget.AdapterView<?> parent){}
+                });
+                space(band,6);
+                soundSlider(band,"Frequency",300,(int)Math.round(100*Math.log10(c.freq[k]/20)),p->freqLabel(20*Math.pow(10,p/100.0)),
+                        p->{c.freq[k]=20*Math.pow(10,p/100.0);apply.run();});
+                soundSlider(band,"Gain",48,(int)Math.round((c.gain[k]+12)*2),p->gainLabel(p/2.0-12),
+                        p->{c.gain[k]=p/2.0-12;apply.run();});
+                soundSlider(band,"Q",98,(int)Math.round(c.q[k]*10-2),p->String.format(Locale.US,"%.1f",(p+2)/10.0),
+                        p->{c.q[k]=(p+2)/10.0;apply.run();});
+                band.addView(qNote,lp(-1,-2));space(content,10);
+            }
+        }else{
+            for(int i=0;i<SoundDsp.TONE_NAMES.length;i++){
+                final int k=i;
+                soundSlider(content,SoundDsp.TONE_NAMES[k],24,(int)Math.round((c.tone[k]+6)*2),
+                        p->gainLabel(p/2.0-6),p->{c.tone[k]=p/2.0-6;apply.run();});
+            }
+            content.addView(text("If the device's own sound enhancement is active, avoid stacking the same tuning twice.",12,MUTED,false),lp(-1,-2));
+        }
+        soundDialog(mode,sc,c,apply);
+    }
+    private LinearLayout extraGroup(LinearLayout parent,String title,String desc){
+        LinearLayout card=column();
+        card.setBackground(bordered(CARD,14,LINE));
+        card.setPadding(dp(13),dp(14),dp(13),dp(6));
+        card.addView(text(title,16,TEXT,true));space(card,5);
+        card.addView(text(desc,12,MUTED,false));space(card,14);
+        parent.addView(card,lp(-1,-2));space(parent,12);
+        return card;
+    }
+    private void extraGain(LinearLayout group,SoundDsp.Config config,int key,String label,int max,boolean reduction,Runnable apply){
+        soundSlider(group,label,max*2,(int)Math.round(config.extra[key]*2),
+                p->p==0?"Off":gainLabel((reduction?-1:1)*p/2.0),
+                p->{config.extra[key]=p/2.0;apply.run();});
+    }
+    private void showExtraEffects(){
+        if(player==null){message("Waiting for playback service.");return;}
+        SoundDsp.Config c=player.soundSettings();
+        ScrollView sc=new ScrollView(this);sc.setFillViewport(true);
+        LinearLayout content=column();content.setPadding(dp(16),dp(14),dp(16),dp(14));
+        content.setBackgroundColor(PANEL);sc.addView(content);
+        content.addView(text("Shape your music beyond the ten frequency bands.",13,MUTED,false),lp(-1,-2));space(content,10);
+        TextView state=text("",13,SOFT,true);
+        Runnable apply=()->{
+            state.setText((c.on[SoundDsp.EQ]?"Enabled":"Equalizer off")+" · "+c.extraCount()+" custom effects");
+            if(player!=null)player.updateSound(c);
+        };
+        if(player.bitPerfectMode){
+            content.addView(text("Bit-perfect mode is on. Disable it before activating effects.",13,SOFT,true));space(content,10);
+        }
+        settingSwitch(content,"wave","Enable equalizer","Extra effects follow this switch",c.on[SoundDsp.EQ],!player.bitPerfectMode,on->{
+            c.on[SoundDsp.EQ]=on;apply.run();
+        });
+        state.setText((c.on[SoundDsp.EQ]?"Enabled":"Equalizer off")+" · "+c.extraCount()+" custom effects");
+        content.addView(state,lp(-1,-2));space(content,12);
+
+        LinearLayout tone=extraGroup(content,"Tone shaping","Adjust bass, brightness and the presence of vocals.");
+        extraGain(tone,c,SoundDsp.BASS,"Bass boost",9,false,apply);
+        extraGain(tone,c,SoundDsp.TREBLE,"Treble boost",9,false,apply);
+        extraGain(tone,c,SoundDsp.VOCAL,"Vocal enhancement",6,false,apply);
+        extraGain(tone,c,SoundDsp.HARSHNESS,"Harshness reduction",6,true,apply);
+        extraGain(tone,c,SoundDsp.LOUDNESS,"Loudness contour",6,false,apply);
+        tone.addView(text("Loudness contour adds a bass/treble curve; it is not volume normalization.",12,MUTED,false));space(tone,8);
+
+        LinearLayout stereo=extraGroup(content,"Stereo & headphones","Adjust the soundstage and left/right presentation. Stereo tracks only.");
+        soundSlider(stereo,"Stereo width",150,(int)Math.round(c.extra[SoundDsp.WIDTH]),
+                p->p==0?"Mono":p==100?"Original":p+"%",
+                p->{c.extra[SoundDsp.WIDTH]=p;apply.run();});
+        soundSlider(stereo,"Headphone crossfeed",40,(int)Math.round(c.extra[SoundDsp.CROSSFEED]),
+                p->p==0?"Off":p+"%",
+                p->{c.extra[SoundDsp.CROSSFEED]=p;apply.run();});
+        soundSlider(stereo,"Channel balance",200,(int)Math.round(c.extra[SoundDsp.BALANCE]+100),
+                p->p==100?"Center":(p<100?"L ":"R ")+Math.abs(p-100)+"%",
+                p->{c.extra[SoundDsp.BALANCE]=p-100;apply.run();});
+
+        LinearLayout dynamics=extraGroup(content,"Dynamics & space","Control peaks or add a subtle room-like atmosphere.");
+        soundSlider(dynamics,"Dynamic range compression",100,(int)Math.round(c.extra[SoundDsp.COMPRESS]),
+                p->p==0?"Off":p+"%",
+                p->{c.extra[SoundDsp.COMPRESS]=p;apply.run();});
+        dynamics.addView(text("Reduces louder peaks without adding makeup gain.",12,MUTED,false));space(dynamics,10);
+        soundSlider(dynamics,"Room ambience",35,(int)Math.round(c.extra[SoundDsp.ROOM]),
+                p->p==0?"Off":p+"%",
+                p->{c.extra[SoundDsp.ROOM]=p;apply.run();});
+        dynamics.addView(text("Short early reflections, not a long reverb tail.",12,MUTED,false));space(dynamics,8);
+
+        content.addView(text("These effects use Lavender PCM DSP. Android playback fallback may support graphic EQ bands only. Automatic boost headroom and bit-perfect bypass still apply.",12,MUTED,false),lp(-1,-2));
+        AlertDialog dialog=new AlertDialog.Builder(this)
+                .setTitle("Additional effects").setView(sc)
+                .setNeutralButton("Reset",(d,w)->{c.resetExtra();apply.run();showExtraEffects();})
+                .setPositiveButton("Done",(d,w)->showSoundEditor(SoundDsp.EQ)).create();
+        dialog.setOnCancelListener(d->showSoundEditor(SoundDsp.EQ));dialog.show();
+    }
+    private AlertDialog soundDialog(int mode,ScrollView sc,SoundDsp.Config c,Runnable apply){
+        AlertDialog d=new AlertDialog.Builder(this).setTitle(soundName(mode)).setView(sc)
+                .setNeutralButton("Reset",(dialog,which)->{c.reset(mode);if(mode==SoundDsp.EQ)c.preamp=0;apply.run();showSoundEditor(mode);})
+                .setPositiveButton("Done",null).create();
+        d.show();return d;
+    }
     private void renderSettings(){
         TextView intro=text("Personalize your listening experience.",14,MUTED,false);
         intro.setPadding(dp(3),dp(3),0,0);
@@ -972,8 +1176,20 @@ public class MainActivity extends Activity {
         audio.addView(volumeBar,lp(-1,40));
         space(audio,6);
 
+        LinearLayout effects=settingsSection("Sound effects");
+        SoundDsp.Config fx=player==null?new SoundDsp.Config():player.soundSettings();
+        settingAction(effects,"wave","Equalizer","10 bands · presets & extra effects",fx.on[SoundDsp.EQ]?"On":"Off",()->showSoundEditor(SoundDsp.EQ));
+        if(player!=null&&player.hiByDevice){
+            settingAction(effects,"wave","Parametric EQ (PEQ)","5 configurable filters",fx.on[SoundDsp.PEQ]?"On":"Off",()->showSoundEditor(SoundDsp.PEQ));
+            settingAction(effects,"wave","MSEB-style sound tuning","Original tonal controls",fx.on[SoundDsp.TONE]?"On":"Off",()->showSoundEditor(SoundDsp.TONE));
+            settingRow(effects,"info","HiBy device detected","Extended sound controls available");
+        }
+        settingRow(effects,"info","Processing status",player==null?"Waiting for playback":player.soundStatus());
+        TextView soundNote=text("Effects use the app's PCM driver when available. Android fallback may support graphic EQ only. Bit-perfect mode bypasses all app effects.",12,MUTED,false);
+        soundNote.setPadding(dp(3),dp(0),dp(3),dp(12));effects.addView(soundNote,lp(-1,-2));
+
         LinearLayout hifi=settingsSection("Hi-Res & Hi-Fi");
-        settingAction(hifi,"wave","Audio driver","Auto detect, Android or source-rate PCM",
+        settingAction(hifi,"wave","Audio driver","Auto, Android or source-rate PCM; effects may select PCM",
                 player==null?"Auto detect":player.driverChoice(),this::chooseAudioDriver);
         settingRow(hifi,"disc","Driver status",player==null?"Waiting for playback":player.driverStatus());
         settingRow(hifi,"info","Hi-Res driver flag",player==null?"Standby":player.driverFlag());
@@ -985,7 +1201,7 @@ public class MainActivity extends Activity {
                 player!=null&&player.usbSourceRate,player!=null&&player.driverMode!=0&&Build.VERSION.SDK_INT>=34,
                 on->{if(player!=null)player.setUsbSourceRate(on);});
         settingSwitch(hifi,"wave","Bit-perfect mode",
-                Build.VERSION.SDK_INT>=34?"Request supported USB bit-perfect PCM; disables upsampling":"Requires Android 14+ and a compatible USB DAC",
+                Build.VERSION.SDK_INT>=34?"Request supported USB bit-perfect PCM; disables sound effects and upsampling":"Requires Android 14+ and a compatible USB DAC",
                 player!=null&&player.bitPerfectMode,player!=null&&Build.VERSION.SDK_INT>=34,
                 this::changeBitPerfect);
         settingRow(hifi,"info","Bit-perfect status",player==null?"Off":player.bitPerfectStatus());
@@ -1013,7 +1229,7 @@ public class MainActivity extends Activity {
         settingAction(library,"plus","Add audio files","Choose songs from your device",null,this::importFiles);
         settingAction(library,"folder","Add folders","Device & SD card folders",null,this::importFolder);
         settingAction(library,"music","View library","Browse your offline collection",count()+" tracks",()->setTab("Library"));
-        settingAction(library,"repeat","Refresh music tags","Read composers, genres and album artists again",
+        settingAction(library,"repeat","Refresh music tags",player!=null&&player.scanningLibraryTags()?player.tagScanStatus():"Read track, album, artist and genre information",
                 player!=null&&player.scanningLibraryTags()?"Scanning":null,()->{
                     if(player!=null){if(player.scanningLibraryTags())message("Metadata scan already running.");else{player.refreshLibraryTags(true);message("Refreshing music tags.");refresh();}}
                 });
@@ -1328,7 +1544,7 @@ public class MainActivity extends Activity {
         if(player==null)return;
         if(!on){player.setBitPerfect(false);return;}
         new AlertDialog.Builder(this).setTitle("Enable USB bit-perfect mode?")
-                .setMessage("First lower the volume on your DAC or amplifier. A compatible USB bit-perfect mixer can bypass app and Android volume controls. Upsampling is turned off and PCM format is set to Auto. If the exact lossless PCM format is unsupported, normal playback remains available.")
+                .setMessage("First lower the volume on your DAC or amplifier. A compatible USB bit-perfect mixer can bypass app and Android volume controls. Sound effects and upsampling are turned off and PCM format is set to Auto. If the exact lossless PCM format is unsupported, normal playback remains available.")
                 .setPositiveButton("Enable",(d,w)->{if(player!=null)player.setBitPerfect(true);})
                 .setNegativeButton("Cancel",(d,w)->refresh())
                 .setOnCancelListener(d->refresh()).show();
@@ -1343,13 +1559,21 @@ public class MainActivity extends Activity {
     private MusicFolderImport folderImporter;
     private MusicFolderImport.Job activeImport;
     private ImportPanel importPanel;
+    private boolean importCanHide=false, importHidden=false;
+    private MusicFolderImport.Snapshot importSnapshot;
+    private MusicFolderImport.Result backgroundResult;
+    private int backgroundAdded;
+    private String backgroundImportError;
+    private TextView importStatusLabel;
+    private ProgressBar importStatusBar;
+    private LinearLayout importStatusIndicator;
     private MusicFolderImport importer(){
         if(folderImporter==null)folderImporter=new MusicFolderImport(this);
         return folderImporter;
     }
 
     private void importFiles(){
-        if(importing){message("Import already in progress.");return;}
+        if(importing){showRunningImport();return;}
         Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);i.setType("audio/*");i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
@@ -1368,7 +1592,7 @@ public class MainActivity extends Activity {
                 .setNegativeButton("Cancel",null).show();
     }
     private void accessDeviceStorage(){
-        if(importing){message("Import already in progress.");return;}
+        if(importing){showRunningImport();return;}
         if(player==null){message("Library is still loading.");return;}
         String permission=Build.VERSION.SDK_INT>=33?android.Manifest.permission.READ_MEDIA_AUDIO:android.Manifest.permission.READ_EXTERNAL_STORAGE;
         if(checkSelfPermission(permission)!=android.content.pm.PackageManager.PERMISSION_GRANTED){
@@ -1407,7 +1631,7 @@ public class MainActivity extends Activity {
     private interface LookupResult<T>{void show(T value);}
 
     private <T> void lookupFolders(String phase,Lookup<T> lookup,LookupResult<T> success,Runnable failure){
-        MusicFolderImport.Job job=beginImport(phase);
+        MusicFolderImport.Job job=beginImport(phase,false);
         if(job==null)return;
         importIo.execute(()->{
             try{
@@ -1484,53 +1708,139 @@ public class MainActivity extends Activity {
                 .setNegativeButton("Cancel",null).show());
     }
 
-    private MusicFolderImport.Job beginImport(String phase){
-        if(importing){message("Import already in progress.");return null;}
+    private boolean hasBackgroundImportNotice(){
+        return importHidden&&activeImport!=null || backgroundResult!=null || backgroundImportError!=null;
+    }
+    private void appendImportIndicator(){
+        importStatusLabel=null;importStatusBar=null;importStatusIndicator=null;
+        if(!hasBackgroundImportNotice())return;
+        LinearLayout chip=column();chip.setGravity(Gravity.CENTER);
+        chip.setPadding(dp(7),dp(5),dp(7),dp(5));chip.setBackground(bordered(CARD,11,LINE));
+        importStatusLabel=text("Importing",11,SOFT,true);
+        importStatusLabel.setGravity(Gravity.CENTER);importStatusLabel.setSingleLine(true);
+        importStatusLabel.setEllipsize(TextUtils.TruncateAt.END);chip.addView(importStatusLabel,lp(-1,-2));
+        space(chip,3);
+        importStatusBar=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);
+        importStatusBar.setMax(100);importStatusBar.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(SOFT));
+        importStatusBar.setProgressTintList(android.content.res.ColorStateList.valueOf(SOFT));
+        importStatusBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(LINE));
+        chip.addView(importStatusBar,lp(-1,4));importStatusIndicator=chip;
+        click(chip,this::openImportIndicator,"Show music import");
+        LinearLayout.LayoutParams layout=lp(64,34);layout.setMargins(dp(4),0,dp(4),0);
+        header.addView(chip,layout);updateImportIndicator();
+    }
+    private void updateImportIndicator(){
+        if(importStatusLabel==null||importStatusBar==null||importStatusIndicator==null)return;
+        if(importHidden&&activeImport!=null){
+            MusicFolderImport.Snapshot snapshot=importSnapshot;
+            importStatusBar.setVisibility(View.VISIBLE);
+            if(snapshot!=null&&snapshot.determinate){
+                int percent=snapshot.found<=0?100:(int)Math.min(100,(long)snapshot.processed*100/snapshot.found);
+                importStatusLabel.setText("Import "+percent+"%");
+                if(importStatusBar.isIndeterminate())importStatusBar.setIndeterminate(false);
+                importStatusBar.setProgress(percent);
+                importStatusIndicator.setContentDescription("Music import "+percent+" percent. Tap for details.");
+            }else{
+                importStatusLabel.setText(snapshot!=null&&snapshot.found>0?snapshot.found+" found":"Importing");
+                if(!importStatusBar.isIndeterminate())importStatusBar.setIndeterminate(true);
+                importStatusIndicator.setContentDescription("Music import scanning folders. Tap for details.");
+            }
+        }else{
+            importStatusBar.setVisibility(View.GONE);
+            importStatusLabel.setText(backgroundImportError!=null?"Import issue":"Import done");
+            importStatusIndicator.setContentDescription(backgroundImportError!=null?"Import issue. Tap for details.":"Import finished. Tap for summary.");
+        }
+    }
+    private void openImportIndicator(){
+        if(activeImport!=null&&importCanHide){showRunningImport();return;}
+        MusicFolderImport.Result result=backgroundResult;
+        int added=backgroundAdded;String error=backgroundImportError;
+        backgroundResult=null;backgroundImportError=null;backgroundAdded=0;refreshHeader();
+        if(error!=null)storageProblem(error);
+        else if(result!=null)showImportResult(result,added);
+    }
+    private void showRunningImport(){
+        if(importCanHide&&activeImport!=null&&importPanel!=null&&!isFinishing()&&!isDestroyed()){
+            if(importHidden){
+                importHidden=false;refreshHeader();importPanel.show();
+            }else if(!importPanel.dialog.isShowing())importPanel.show();
+        }else message("Import already in progress.");
+    }
+    private void hideImport(MusicFolderImport.Job job){
+        if(job!=activeImport||!importCanHide||importPanel==null||isFinishing()||isDestroyed())return;
+        importHidden=true;
+        importPanel.dismiss(); // dismiss is not cancel: worker and job continue.
+        refreshHeader();
+    }
+    private MusicFolderImport.Job beginImport(String phase,boolean canHide){
+        if(importing){showRunningImport();return null;}
         if(player==null){message("Library is still loading.");return null;}
-        importing=true;MusicFolderImport.Job job=new MusicFolderImport.Job();activeImport=job;
-        importPanel=new ImportPanel(job,phase);importPanel.show();return job;
+        importing=true;importCanHide=canHide;importHidden=false;importSnapshot=null;
+        backgroundResult=null;backgroundAdded=0;backgroundImportError=null;
+        MusicFolderImport.Job job=new MusicFolderImport.Job();activeImport=job;
+        importPanel=new ImportPanel(job,phase,canHide);refreshHeader();importPanel.show();return job;
     }
     private boolean endImport(MusicFolderImport.Job job){
         if(job!=activeImport||job.cancelled||isFinishing()||isDestroyed())return false;
-        activeImport=null;importing=false;
+        activeImport=null;importing=false;importHidden=false;importCanHide=false;importSnapshot=null;
         if(importPanel!=null){importPanel.dismiss();importPanel=null;}
-        return true;
+        refreshHeader();return true;
     }
     private void cancelImport(MusicFolderImport.Job job){
-        if(job!=activeImport)return;job.cancel();activeImport=null;importing=false;
+        if(job!=activeImport)return;
+        boolean wasScan=importCanHide;job.cancel();activeImport=null;importing=false;
+        importHidden=false;importCanHide=false;importSnapshot=null;
         if(importPanel!=null){importPanel.dismiss();importPanel=null;}
-        if(!isFinishing()&&!isDestroyed())message("Import cancelled. No new tracks added.");
+        if(!isFinishing()&&!isDestroyed()){
+            refreshHeader();if(wasScan)message("Import cancelled. No new tracks added.");
+        }
     }
     private void closeImporter(){
         if(activeImport!=null){activeImport.cancel();activeImport=null;}
         if(importPanel!=null){importPanel.dismiss();importPanel=null;}
-        importing=false;importIo.shutdownNow();
+        importing=false;importCanHide=false;importHidden=false;importSnapshot=null;importIo.shutdownNow();
+    }
+    private void finishImportFailure(MusicFolderImport.Job job,String error){
+        boolean hidden=importHidden&&job==activeImport;
+        if(!endImport(job))return;
+        if(hidden){
+            backgroundImportError=error;refreshHeader();message("Music import could not finish. Tap Import issue for details.");
+        }else storageProblem(error);
     }
     private void startImport(MusicFolderImport.Discovery discovery){
-        MusicFolderImport.Job job=beginImport("Preparing music import");if(job==null)return;
+        MusicFolderImport.Job job=beginImport("Preparing music import",true);if(job==null)return;
         ArrayList<Uri> existing=new ArrayList<>();for(Track t:player.tracks)existing.add(t.getUri());
         importIo.execute(()->{
             try{
                 MusicFolderImport.Result result=importer().run(job,existing,discovery,snapshot->handler.post(()->{
-                    if(activeImport==job&&importPanel!=null)importPanel.update(snapshot);
+                    if(activeImport==job&&importPanel!=null){
+                        importSnapshot=snapshot;importPanel.update(snapshot);updateImportIndicator();
+                    }
                 }));
                 job.check();handler.post(()->{
                     if(activeImport!=job||job.cancelled||isFinishing()||isDestroyed())return;
-                    if(player==null){endImport(job);message("Library disconnected; try again.");return;}
+                    if(player==null){finishImportFailure(job,"Library disconnected; try again.");return;}
+                    boolean hidden=importHidden;
                     int before=player.tracks.size();player.addTracks(result.tracks);
                     int added=player.tracks.size()-before;
                     if(!endImport(job))return;
-                    if(added>0)setTab("Library");
-                    showImportResult(result,added);
+                    if(hidden){
+                        // Do not force-navigation or a blocking result dialog for a hidden import.
+                        backgroundResult=result;backgroundAdded=added;refreshHeader();
+                        message(added>0?added+" tracks imported.":"Import finished. Tap Import done for details.");
+                    }else{
+                        if(added>0)setTab("Library");
+                        showImportResult(result,added);
+                    }
                 });
             }catch(java.util.concurrent.CancellationException|android.os.OperationCanceledException ignored){}
-            catch(Exception e){handler.post(()->{if(endImport(job))storageProblem("The import could not finish. No new tracks added.");});}
+            catch(Exception e){handler.post(()->finishImportFailure(job,"The import could not finish. No new tracks added."));}
         });
     }
     private void showImportResult(MusicFolderImport.Result result,int added){
         String status=added>0?added+" new track"+(added==1?"":"s")+" added to your library.":result.found>0?"No new tracks were added.":"No audio files were found.";
         String detail=status+"\n\nFolders scanned: "+result.folders+"\nAudio files found: "+result.found+"\nAlready in library / duplicates: "+result.duplicates+"\nUnreadable files or folders: "+result.errors;
-        if(result.metadataUnavailable>0)detail+="\nMetadata unavailable: "+result.metadataUnavailable+" (filename used)";
+        if(result.metadataPending>0&&added>0)detail+="\n\nMusic is ready to play. Song details and album / artist tags will update in the background.";
         if(!result.reason.isEmpty())detail+="\n"+result.reason;
         if(result.errors>0)detail+="\n\nCheck that the SD card is mounted and the app has music permission.";
         AlertDialog.Builder b=new AlertDialog.Builder(this).setTitle(added>0?"Import complete":"Import finished")
@@ -1545,7 +1855,7 @@ public class MainActivity extends Activity {
         final TextView phase,current,percentage,folders,found,added,skipped;
         final ProgressBar bar;
         final ScanGraphic graphic;
-        ImportPanel(MusicFolderImport.Job job,String initial){
+        ImportPanel(MusicFolderImport.Job job,String initial,boolean canHide){
             dialog=new Dialog(MainActivity.this);
             dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
             LinearLayout panel=column();panel.setPadding(dp(22),dp(21),dp(22),dp(18));
@@ -1569,12 +1879,19 @@ public class MainActivity extends Activity {
             space(panel,17);
             TextView cancel=text("Cancel import",14,SOFT,true);cancel.setGravity(Gravity.CENTER);
             cancel.setBackground(bordered(CARD,13,LINE));cancel.setPadding(dp(12),dp(12),dp(12),dp(12));
-            click(cancel,()->cancelImport(job),"Cancel import");panel.addView(cancel,lp(-1,48));
+            click(cancel,()->cancelImport(job),"Cancel import");
+            if(canHide){
+                LinearLayout actions=row();actions.addView(cancel,weight(1,48));gap(actions,8);
+                TextView hide=text("Hide",14,ON_ACCENT,true);hide.setGravity(Gravity.CENTER);
+                hide.setBackground(solidBorder(LAV,13,LINE));
+                click(hide,()->hideImport(job),"Hide import and continue in background");
+                actions.addView(hide,weight(1,48));panel.addView(actions,lp(-1,-2));
+            }else panel.addView(cancel,lp(-1,48));
             ScrollView panelScroll=new ScrollView(MainActivity.this);
             panelScroll.setFillViewport(false);panelScroll.setVerticalScrollBarEnabled(false);
             panelScroll.addView(panel,new ScrollView.LayoutParams(-1,-2));
             dialog.setContentView(panelScroll);dialog.setCanceledOnTouchOutside(false);
-            dialog.setOnCancelListener(d->cancelImport(job));
+            dialog.setOnCancelListener(d->{if(canHide)hideImport(job);else cancelImport(job);});
         }
         TextView metric(LinearLayout group,String label){
             LinearLayout cell=column();cell.setGravity(Gravity.CENTER);cell.setPadding(dp(6),dp(10),dp(6),dp(10));
@@ -1583,7 +1900,10 @@ public class MainActivity extends Activity {
             group.addView(cell,weight(1,-2));return number;
         }
         void show(){
+            if(dialog.isShowing())return;
             dialog.show();
+            if(importSnapshot!=null)update(importSnapshot);
+            graphic.invalidate();
             Window window=dialog.getWindow();if(window!=null){window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
                 window.setLayout(Math.max(dp(180),Math.min(getResources().getDisplayMetrics().widthPixels-dp(24),dp(360))),getResources().getDisplayMetrics().heightPixels<dp(520)?Math.max(dp(180),getResources().getDisplayMetrics().heightPixels-dp(70)):-2);}
         }

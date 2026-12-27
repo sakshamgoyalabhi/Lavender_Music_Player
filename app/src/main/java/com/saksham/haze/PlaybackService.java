@@ -22,11 +22,61 @@ public class PlaybackService extends Service {
     private final ExecutorService tagExecutor=Executors.newSingleThreadExecutor();
     private final Handler tagsHandler=new Handler(Looper.getMainLooper());
     private boolean scanningTags=false;
+    private int tagScanTotal=0, tagScanDone=0;
+    private long lastTagRefresh=0, lastTagSave=0;
     public int index=-1; public boolean shuffle=false,repeat=false,ready=false,preparing=false;
     public boolean hiFiMode=true, usbSourceRate=true, bitPerfectMode=false;
     // 0 = Android system player, 1 = auto-detect, 2 = PCM AudioTrack driver.
     public int driverMode=1, upsampleFactor=1, preferredPcmEncoding=0;
     private PcmDriver pcm;
+    public final boolean hiByDevice=SoundDsp.isHiBy();
+    private SoundDsp.Config sound=new SoundDsp.Config();
+    private android.media.audiofx.Equalizer nativeEq;
+    private float nativeEqHeadroom=1;
+    private boolean nativeEqActive=false;
+    public SoundDsp.Config soundSettings(){return sound.copy();}
+    public boolean updateSound(SoundDsp.Config next){
+        if(next==null||bitPerfectMode&&next.enabled())return false;
+        next=next.copy();next.sanitize(hiByDevice,bitPerfectMode);
+        boolean backendChanged=sound.enabled()!=next.enabled();
+        boolean toggleChanged=!java.util.Arrays.equals(sound.on,next.on)||sound.extraActive()!=next.extraActive();
+        sound=next;sound.save(prefs);
+        if(backendChanged){reconfigureAudio();return true;}
+        if(pcm!=null)pcm.setSound(next);
+        if(media!=null&&ready){applyNativeEq();applyVolume();}
+        if(toggleChanged)notifyChanges();
+        return true;
+    }
+    public String soundStatus(){
+        if(bitPerfectMode)return "Bypassed · bit-perfect mode";
+        if(!sound.enabled())return "Off";
+        if(pcm!=null&&ready)return "Active · Lavender PCM DSP";
+        if(preparing)return "Preparing audio effects…";
+        if(media!=null&&ready){
+            String status=nativeEqActive?"Android session EQ active":sound.on[SoundDsp.EQ]?"Android session EQ unavailable":"No EQ enabled";
+            return (sound.on[SoundDsp.PEQ]||sound.on[SoundDsp.TONE]||sound.extraActive())?status+"; extra effects unavailable on fallback":status;
+        }
+        return "Enabled · applies on playback";
+    }
+    private void releaseNativeEq(){
+        if(nativeEq!=null){try{nativeEq.release();}catch(Exception ignored){}nativeEq=null;}
+        nativeEqHeadroom=1;nativeEqActive=false;
+    }
+    private void applyNativeEq(){
+        if(media==null||bitPerfectMode||!sound.on[SoundDsp.EQ]){releaseNativeEq();return;}
+        try{
+            if(nativeEq==null)nativeEq=new android.media.audiofx.Equalizer(0,media.getAudioSessionId());
+            short[] range=nativeEq.getBandLevelRange();double boost=0;
+            for(short band=0;band<nativeEq.getNumberOfBands();band++){
+                double hz=nativeEq.getCenterFreq(band)/1000.0;
+                short level=(short)Math.max(range[0],Math.min(range[1],Math.round(sound.graphicGain(hz)*100)));
+                nativeEq.setBandLevel(band,level);boost=Math.max(boost,level/100.0);
+            }
+            nativeEqActive=nativeEq.setEnabled(true)==android.media.audiofx.AudioEffect.SUCCESS&&nativeEq.getEnabled();
+            if(!nativeEqActive){releaseNativeEq();return;}
+            nativeEqHeadroom=(float)Math.pow(10,(sound.preamp-boost)/20);
+        }catch(Exception ignored){releaseNativeEq();}
+    }
     private int pendingPosition=0;
     private String driverStatus="Waiting for playback";
     private int lastPcmRouteId=-1;
@@ -87,10 +137,9 @@ public class PlaybackService extends Service {
         if(upsampleFactor!=2&&upsampleFactor!=4)upsampleFactor=1;
         if(bitPerfectMode){upsampleFactor=1;preferredPcmEncoding=0;}
         shuffle=prefs.getBoolean("shuffle",false);repeat=prefs.getBoolean("repeat",false);volume=prefs.getFloat("volume",0.8f);
-        // Previously enabled equalizer must never silently carry over.
-        prefs.edit().putBoolean("eqEnabled",false).apply();
+        sound=SoundDsp.Config.load(prefs,hiByDevice,bitPerfectMode);
     }
-    public void save(){JSONArray arr=new JSONArray();for(Track t:tracks)arr.put(t.json());android.content.SharedPreferences.Editor e=prefs.edit().putString("tracks",arr.toString()).putInt("index",index).putBoolean("shuffle",shuffle).putBoolean("repeat",repeat).putFloat("volume",volume).putBoolean("eqEnabled",false).putBoolean("hiFi",hiFiMode).putBoolean("usbSourceRate",usbSourceRate).putInt("driverMode_v2",driverMode).putBoolean("bitPerfect_v2",bitPerfectMode).putInt("upsample_v2",upsampleFactor).putInt("pcmEncoding_v2",preferredPcmEncoding)
+    public void save(){JSONArray arr=new JSONArray();for(Track t:tracks)arr.put(t.json());android.content.SharedPreferences.Editor e=prefs.edit().putString("tracks",arr.toString()).putInt("index",index).putBoolean("shuffle",shuffle).putBoolean("repeat",repeat).putFloat("volume",volume).putBoolean("hiFi",hiFiMode).putBoolean("usbSourceRate",usbSourceRate).putInt("driverMode_v2",driverMode).putBoolean("bitPerfect_v2",bitPerfectMode).putInt("upsample_v2",upsampleFactor).putInt("pcmEncoding_v2",preferredPcmEncoding)
             .putString("playlists_v1",playlistJson().toString())
             .putString("recent_v1",uriJson(recentPlayed).toString())
             .putString("queue_v1",uriJson(scopedQueue).toString()).putString("queue_name",queueName);e.apply();}
@@ -107,7 +156,7 @@ public class PlaybackService extends Service {
     private void notifyChanges(){requestSourceInfo();updateSession();for(Runnable r:new ArrayList<>(listeners))r.run();}
     public void addTracks(List<Track> additions){
         HashSet<String> existing=new HashSet<>();for(Track t:tracks)existing.add(t.uri);
-        for(Track t:additions)if(existing.add(t.uri))tracks.add(t);if(index<0&&!tracks.isEmpty())index=0;save();notifyChanges();refreshLibraryTags(false);
+        for(Track t:additions)if(existing.add(t.uri))tracks.add(t);if(index<0&&!tracks.isEmpty())index=0;save();refreshLibraryTags(false);notifyChanges();
     }
     public void favorite(String uri){for(Track t:tracks)if(t.uri.equals(uri)){t.favorite=!t.favorite;break;}save();notifyChanges();}
     public void remove(String uri){
@@ -145,13 +194,13 @@ public class PlaybackService extends Service {
         // No PCM or USB mixer resources should remain allocated for a paused selection.
         if(!start){ready=true;preparing=false;playOnReady=false;driverStatus="Paused · driver will be selected on play";notifyChanges();return;}
         preparing=true;playOnReady=start;lastPcmRouteId=-1;
-        if(!forceAndroid&&driverMode!=0){
+        if(!forceAndroid&&(driverMode!=0||sound.enabled())){
             driverStatus="Checking PCM driver…";
             PcmDriver candidate=new PcmDriver(this,track.getUri(),manager,musicAttributes,audioHandler,
                     new PcmDriver.Listener(){
                         @Override public void ready(PcmDriver d){
                             if(pcm!=d||destroyed)return;
-                            preparing=false;ready=true;driverStatus="Hi-Res PCM · AudioTrack";
+                            preparing=false;ready=true;driverStatus=sound.enabled()?"PCM AudioTrack · sound DSP":"Hi-Res PCM · AudioTrack";
                             if(d.duration()>0)track.duration=d.duration();
                             applyVolume();save();if(playOnReady)startReady();else notifyChanges();
                         }
@@ -182,7 +231,7 @@ public class PlaybackService extends Service {
                             }
                             notifyChanges();
                         }
-                    },driverMode,usbSourceRate,bitPerfectMode,upsampleFactor,preferredPcmEncoding,pendingPosition,volume);
+                    },sound.enabled()?2:driverMode,usbSourceRate,bitPerfectMode,upsampleFactor,preferredPcmEncoding,pendingPosition,volume,sound);
             pcm=candidate;candidate.prepare();notifyChanges();return;
         }
         driverStatus=fallbackReason==null?"Android system · MediaPlayer":
@@ -199,6 +248,7 @@ public class PlaybackService extends Service {
             p.setDataSource(this,track.getUri());
             p.setOnPreparedListener(mp->{if(media!=mp)return;preparing=false;ready=true;try{
                 track.duration=mp.getDuration();if(pendingPosition>0)mp.seekTo(Math.min(pendingPosition,mp.getDuration()));
+                applyNativeEq();
                 applyVolume();save();if(playOnReady)startReady();else notifyChanges();
             }catch(Exception e){fail("Could not prepare this file.");}});
             p.setOnCompletionListener(mp->{if(media==mp)next(true);});
@@ -377,24 +427,48 @@ public class PlaybackService extends Service {
         ArrayList<String> list=playlists.get(name);if(list!=null&&list.remove(uri)){save();notifyChanges();}
     }
     public boolean scanningLibraryTags(){return scanningTags;}
+    public String tagScanStatus(){
+        return scanningTags?"Reading music tags in background · "+tagScanDone+" / "+tagScanTotal:"Music tags up to date";
+    }
+    private void applyTagBatch(Map<Track,Track.Metadata> results,int done,boolean complete){
+        if(destroyed)return;
+        // Only main-thread mutations. Favorites, playlists and track URIs are untouched.
+        for(Map.Entry<Track,Track.Metadata> entry:results.entrySet())entry.getKey().applyMetadata(entry.getValue());
+        tagScanDone=done;
+        long now=SystemClock.elapsedRealtime();
+        if(complete||now-lastTagSave>=15000){save();lastTagSave=now;}
+        if(complete)scanningTags=false;
+        // Avoid rebuilding the entire library UI on every individual song.
+        if(complete||now-lastTagRefresh>=4000){
+            lastTagRefresh=now;notifyChanges();updateNotification();
+        }
+        if(complete)refreshLibraryTags(false);
+    }
     public void refreshLibraryTags(boolean force){
         if(destroyed||scanningTags)return;
         ArrayList<Track> work=new ArrayList<>();
-        for(Track t:tracks)if(force||!t.tagsScanned)work.add(t);
+        for(Track t:tracks)if(force||t.metadataPending||!t.tagsScanned)work.add(t);
         if(work.isEmpty())return;
-        scanningTags=true;
+        scanningTags=true;tagScanTotal=work.size();tagScanDone=0;
+        lastTagRefresh=lastTagSave=SystemClock.elapsedRealtime();
         tagExecutor.execute(()->{
-            LinkedHashMap<String,Track.Tags> results=new LinkedHashMap<>();
+            try{android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);}catch(Exception ignored){}
+            LinkedHashMap<Track,Track.Metadata> batch=new LinkedHashMap<>();
+            int done=0;long lastBatch=SystemClock.elapsedRealtime();
             for(Track t:work){
-                if(Thread.currentThread().isInterrupted())break;
-                results.put(t.uri,Track.readTags(this,t.getUri()));
+                if(Thread.currentThread().isInterrupted())return;
+                batch.put(t,Track.readMetadata(this,t.getUri()));done++;
+                long now=SystemClock.elapsedRealtime();
+                if(done<work.size()&&(batch.size()>=64||now-lastBatch>=1800)){
+                    final LinkedHashMap<Track,Track.Metadata> ready=new LinkedHashMap<>(batch);
+                    final int processed=done;
+                    tagsHandler.post(()->applyTagBatch(ready,processed,false));
+                    batch.clear();lastBatch=now;
+                }
             }
-            tagsHandler.post(()->{
-                if(destroyed)return;
-                for(Track t:tracks)if(results.containsKey(t.uri))t.applyTags(results.get(t.uri));
-                scanningTags=false;save();notifyChanges();
-                refreshLibraryTags(false);
-            });
+            final LinkedHashMap<Track,Track.Metadata> remaining=new LinkedHashMap<>(batch);
+            final int processed=done;
+            tagsHandler.post(()->applyTagBatch(remaining,processed,true));
         });
     }
     private void onFocus(int change){
@@ -408,7 +482,7 @@ public class PlaybackService extends Service {
     private void applyVolume(){
         float v=ducked?volume*.2f:volume;
         if(pcm!=null)pcm.setVolume(v);
-        if(media!=null)try{media.setVolume(v,v);}catch(Exception ignored){}
+        if(media!=null)try{media.setVolume(v*nativeEqHeadroom,v*nativeEqHeadroom);}catch(Exception ignored){}
     }
     private void reconfigureAudio(){
         boolean active=isPlaying()||preparing&&playOnReady;
@@ -427,7 +501,10 @@ public class PlaybackService extends Service {
     }
     public void setBitPerfect(boolean enable){
         bitPerfectMode=enable;
-        if(enable){if(driverMode==0)driverMode=1;hiFiMode=true;upsampleFactor=1;preferredPcmEncoding=0;}
+        if(enable){
+            if(driverMode==0)driverMode=1;hiFiMode=true;upsampleFactor=1;preferredPcmEncoding=0;
+            SoundDsp.Config bypass=sound.copy();bypass.sanitize(hiByDevice,true);sound=bypass;sound.save(prefs);
+        }
         reconfigureAudio();
     }
     public void setUpsample(int factor){
@@ -754,7 +831,7 @@ public class PlaybackService extends Service {
     }
 
     private void fail(String message){error=message;releasePlayer();abandonFocus();endForeground();notifyChanges();}
-    private void releasePlayer(){if(pcm!=null){PcmDriver previous=pcm;pcm=null;previous.release();}clearUsbPreference();routedOutput="Not playing";if(media!=null){try{media.reset();media.release();}catch(Exception ignored){}media=null;}ready=false;preparing=false;}
+    private void releasePlayer(){releaseNativeEq();if(pcm!=null){PcmDriver previous=pcm;pcm=null;previous.release();}clearUsbPreference();routedOutput="Not playing";if(media!=null){try{media.reset();media.release();}catch(Exception ignored){}media=null;}ready=false;preparing=false;}
     private void updateSession(){if(session==null)return;Track t=current();if(t!=null){MediaMetadata.Builder meta=new MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_TITLE,t.title).putString(MediaMetadata.METADATA_KEY_ARTIST,t.artist).putString(MediaMetadata.METADATA_KEY_ALBUM,t.album).putLong(MediaMetadata.METADATA_KEY_DURATION,t.duration);if(artwork!=null)meta.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART,artwork);session.setMetadata(meta.build());}
         int state=isPlaying()?PlaybackState.STATE_PLAYING:preparing?PlaybackState.STATE_BUFFERING:t==null?PlaybackState.STATE_NONE:PlaybackState.STATE_PAUSED;session.setPlaybackState(new PlaybackState.Builder().setActions(PlaybackState.ACTION_PLAY|PlaybackState.ACTION_PAUSE|PlaybackState.ACTION_PLAY_PAUSE|PlaybackState.ACTION_SKIP_TO_NEXT|PlaybackState.ACTION_SKIP_TO_PREVIOUS|PlaybackState.ACTION_SEEK_TO|PlaybackState.ACTION_STOP).setState(state,position(),isPlaying()?1f:0f).build());}
     private PendingIntent command(String a,int code){return PendingIntent.getService(this,code,new Intent(this,PlaybackService.class).setAction(a),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);}

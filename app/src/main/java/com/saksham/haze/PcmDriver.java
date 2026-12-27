@@ -46,12 +46,15 @@ final class PcmDriver {
     private long framesWritten;
     private volatile long positionBaseMs, finalPositionMs;
     private Upsampler resampler;
+    private volatile SoundDsp.Config sound;
+    private SoundDsp.Processor soundProcessor;
+    void setSound(SoundDsp.Config config){sound=config;}
 
     PcmDriver(Context c,Uri source,AudioManager m,AudioAttributes a,Handler h,Listener l,
-              int mode,boolean usbRate,boolean bitPerfect,int factor,int requestedEncoding,int initialMs,float volume) {
+              int mode,boolean usbRate,boolean bitPerfect,int factor,int requestedEncoding,int initialMs,float volume,SoundDsp.Config sound) {
         context=c.getApplicationContext();uri=source;manager=m;attrs=a;main=h;listener=l;
         this.mode=mode;this.usbRate=usbRate;this.bitPerfect=bitPerfect;this.factor=factor;this.requestedEncoding=requestedEncoding;
-        this.initialMs=Math.max(0,initialMs);positionBaseMs=this.initialMs;this.volume=volume;
+        this.sound=sound;this.initialMs=Math.max(0,initialMs);positionBaseMs=this.initialMs;this.volume=volume;
     }
     void prepare(){worker=new Thread(this::run,"Lavender PCM");worker.start();}
     boolean isPlaying(){return playing&&!released&&initialized;}
@@ -396,6 +399,14 @@ final class PcmDriver {
         writeConverted(data,inputEncoding,wake);
     }
     private void writeConverted(ByteBuffer data,int inputEncoding,PowerManager.WakeLock wake)throws Exception{
+        SoundDsp.Config config=sound;
+        if(!bitPerfect&&config!=null){
+            if(soundProcessor==null&&config.enabled())soundProcessor=new SoundDsp.Processor(streamRate,channels);
+            if(soundProcessor!=null&&soundProcessor.needsProcessing(config)){
+                if(inputEncoding!=AudioFormat.ENCODING_PCM_FLOAT)data=convertFormat(data,inputEncoding,AudioFormat.ENCODING_PCM_FLOAT);
+                data=soundProcessor.process(data,config);inputEncoding=AudioFormat.ENCODING_PCM_FLOAT;
+            }
+        }
         if(inputEncoding!=streamEncoding)data=convertFormat(data,inputEncoding,streamEncoding);
         if(!data.hasRemaining())return;
         check();if(!waitPlaying())throw new CancellationException();

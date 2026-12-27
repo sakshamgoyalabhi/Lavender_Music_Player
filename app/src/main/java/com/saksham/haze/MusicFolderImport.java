@@ -2,7 +2,6 @@ package com.saksham.haze;
 
 import android.content.*;
 import android.database.Cursor;
-import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.*;
 import android.os.storage.*;
@@ -23,7 +22,16 @@ final class MusicFolderImport {
     };
     private final Context context;
     private final ContentResolver resolver;
-    MusicFolderImport(Context c){context=c.getApplicationContext();resolver=context.getContentResolver();}
+    private final String primaryPath;
+    private static final Set<String> AUDIO_EXTENSIONS=new HashSet<>(Arrays.asList(
+            "mp3","flac","wav","wave","m4a","m4b","aac","ogg","oga","opus","aif","aiff","alac","wma","amr","ape","mp2","mka","ac3","eac3","dsf","dff","wv","tta"));
+    MusicFolderImport(Context c){
+        context=c.getApplicationContext();resolver=context.getContentResolver();
+        File primary=Environment.getExternalStorageDirectory();
+        String path=primary.getAbsolutePath();
+        try{path=primary.getCanonicalPath();}catch(Exception ignored){}
+        primaryPath=path;
+    }
 
     static final class Job {
         volatile boolean cancelled;
@@ -60,7 +68,7 @@ final class MusicFolderImport {
     interface Discovery {void discover(Collector collector)throws Exception;}
     static final class Result {
         final ArrayList<Track> tracks=new ArrayList<>();
-        int folders,found,processed,duplicates,errors,metadataUnavailable;
+        int folders,found,processed,duplicates,errors,metadataPending;
         String reason="";
     }
     final class Collector {
@@ -91,16 +99,16 @@ final class MusicFolderImport {
         void parse(){
             // Already-known candidates count as examined. Found is the real denominator.
             result.processed=result.duplicates;
-            emit("Reading song details","Preparing song tags",true,true);
+            emit("Adding tracks","Registering audio files",true,true);
             for(Item item:candidates.values()){
                 job.check();
                 try{
-                    Track track=readTrack(item,job,result);
+                    Track track=registerTrack(item,job,result);
                     if(track!=null)result.tracks.add(track);else result.errors++;
                 }catch(CancellationException e){throw e;}
                 catch(Exception e){result.errors++;}
                 result.processed++;
-                emit("Reading song details",item.name,true,false);
+                emit("Adding tracks",item.name,true,false);
             }
             emit("Saving library","Finishing import",true,true);
         }
@@ -115,7 +123,8 @@ final class MusicFolderImport {
     static boolean audio(String name,String mime){
         if(mime!=null&&mime.toLowerCase(Locale.ROOT).startsWith("audio/"))return true;
         if(name==null)return false;
-        return name.toLowerCase(Locale.ROOT).matches(".*\\.(mp3|flac|wav|wave|m4a|m4b|aac|ogg|oga|opus|aif|aiff|alac|wma|amr|ape|mp2|mka|ac3|eac3|dsf|dff|wv|tta)$");
+        int dot=name.lastIndexOf('.');
+        return dot>=0&&dot+1<name.length()&&AUDIO_EXTENSIONS.contains(name.substring(dot+1).toLowerCase(Locale.ROOT));
     }
     private static boolean directoryMime(String mime){return DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)||"application/x-directory".equals(mime)||"inode/directory".equals(mime);}
     boolean persist(Uri uri){
@@ -205,21 +214,27 @@ final class MusicFolderImport {
         for(File f:entries){job.check();if(f.isDirectory()&&allowedFolder(f)&&inside(root,f))out.add(f);}
         Collections.sort(out,(a,b)->a.getName().compareToIgnoreCase(b.getName()));return out;
     }
+    private static boolean withinPath(String root,String path){return path.equals(root)||path.startsWith(root+File.separator);}
     void discoverFiles(File root,List<File> seeds,Collector out){
         ArrayDeque<File> pending=new ArrayDeque<>(seeds);HashSet<String> seen=new HashSet<>();
+        final String rootPath;
+        try{rootPath=root.getCanonicalPath();}catch(IOException e){out.error();return;}
         while(!pending.isEmpty()){
             out.job.check();File dir=pending.removeFirst();
             try{
-                if(!inside(root,dir)||!seen.add(dir.getCanonicalPath()))continue;
-                out.visit(dir.getName());File[] entries=dir.listFiles();
+                // Resolve each folder once; only canonicalize actual audio candidates.
+                File canonicalDir=dir.getCanonicalFile();
+                if(!withinPath(rootPath,canonicalDir.getPath())||!seen.add(canonicalDir.getPath()))continue;
+                out.visit(dir.getName());File[] entries=canonicalDir.listFiles();
                 if(entries==null){out.error();continue;}
                 for(File f:entries){
-                    out.job.check();
-                    if(!inside(root,f)){out.error();continue;}
-                    if(f.isDirectory()){if(allowedFolder(f))pending.add(f);}
-                    else if(f.isFile()&&audio(f.getName(),null)){
-                        Uri u=Uri.fromFile(f.getCanonicalFile());out.add(new Item(u,f.getName(),key(u)));
-                    }
+                    out.job.check();String name=f.getName();
+                    if(f.isDirectory()){if(allowedFolder(f))pending.add(f);continue;}
+                    if(!audio(name,null)||!f.isFile())continue;
+                    File canonical=f.getCanonicalFile();
+                    if(!withinPath(rootPath,canonical.getPath())){out.error();continue;}
+                    Uri uri=Uri.fromFile(canonical);
+                    out.add(new Item(uri,name,fileKeyFromPath(canonical.getPath())));
                 }
             }catch(CancellationException e){throw e;}
             catch(Exception e){out.error();}
@@ -267,7 +282,11 @@ final class MusicFolderImport {
         for(IndexedFolder f:folders){out.visit(f.label);for(Item item:f.tracks)out.add(item);}
     }
     String key(Uri uri){
-        if("file".equals(uri.getScheme()))return fileKey(new File(uri.getPath()));
+        if("file".equals(uri.getScheme())&&uri.getPath()!=null){
+            String path=uri.getPath();
+            if(path.startsWith(primaryPath+"/")||path.startsWith("/storage/")&&!path.startsWith("/storage/self/")&&!path.startsWith("/storage/emulated/")&&!path.contains("/../")&&!path.contains("/./"))return fileKeyFromPath(path);
+            return fileKey(new File(path));
+        }
         try{
             if(DocumentsContract.isDocumentUri(context,uri)){
                 String id=DocumentsContract.getDocumentId(uri);
@@ -294,14 +313,16 @@ final class MusicFolderImport {
     private static String normalizeVolume(String s){if(s==null)return "";String v=s.toLowerCase(Locale.ROOT);return v.equals("external_primary")||v.equals("primary")?"primary":v;}
     private static String stripSlash(String s){while(s.startsWith("/"))s=s.substring(1);while(s.endsWith("/"))s=s.substring(0,s.length()-1);return s;}
     private static String storageKey(String volume,String path){return "storage:"+normalizeVolume(volume)+"/"+stripSlash(path);}
-    private static String fileKey(File file){
-        String p;try{p=file.getCanonicalPath();}catch(Exception e){p=file.getAbsolutePath();}
-        String primary=Environment.getExternalStorageDirectory().getAbsolutePath();
-        try{primary=Environment.getExternalStorageDirectory().getCanonicalPath();}catch(Exception ignored){}
-        if(p.startsWith(primary+"/"))return storageKey("primary",p.substring(primary.length()+1));
-        String[] parts=p.split("/",4);
+    private String fileKey(File file){
+        String path;try{path=file.getCanonicalPath();}catch(Exception e){path=file.getAbsolutePath();}
+        return fileKeyFromPath(path);
+    }
+    private String fileKeyFromPath(String path){
+        if(path.startsWith(primaryPath+"/"))return storageKey("primary",path.substring(primaryPath.length()+1));
+        if(path.startsWith("/sdcard/"))return storageKey("primary",path.substring("/sdcard/".length()));
+        String[] parts=path.split("/",4);
         if(parts.length==4&&"storage".equals(parts[1])&&!"emulated".equals(parts[2])&&!"self".equals(parts[2]))return storageKey(parts[2],parts[3]);
-        return "file:"+p;
+        return "file:"+path;
     }
     Item picked(Uri uri){
         String name=null;
@@ -312,31 +333,33 @@ final class MusicFolderImport {
         if(name==null)name=uri.getLastPathSegment();if(name==null)name="Unknown track";
         return new Item(uri,name,key(uri));
     }
-    private Track readTrack(Item item,Job job,Result result)throws IOException{
+    /**
+     * Fast registration only. Local paths are checked for readability, not decoded.
+     * Metadata is hydrated by PlaybackService after the library is available.
+     */
+    private Track registerTrack(Item item,Job job,Result result)throws IOException{
         job.check();
-        // Don't commit phantom tracks if the provider grants a URI but cannot open it.
-        try(android.content.res.AssetFileDescriptor fd=resolver.openAssetFileDescriptor(item.uri,"r",job.signal)){
-            if(fd==null)return null;
-        }catch(OperationCanceledException e){throw new CancellationException();}
-        catch(Exception assetFailure){
-            job.check();try(InputStream input=resolver.openInputStream(item.uri)){if(input==null)return null;}catch(Exception e){return null;}
+        String album="Local collection";
+        if("file".equals(item.uri.getScheme())&&item.uri.getPath()!=null){
+            File file=new File(item.uri.getPath());
+            if(!file.canRead())return null;
+            File parent=file.getParentFile();
+            if(parent!=null&&!parent.getName().isEmpty()&&!parent.getName().equalsIgnoreCase("Music"))album=parent.getName();
+        }else{
+            // Individual content-provider picks must be openable before registering.
+            try(android.content.res.AssetFileDescriptor fd=resolver.openAssetFileDescriptor(item.uri,"r",job.signal)){
+                if(fd==null)return null;
+            }catch(OperationCanceledException e){throw new CancellationException();}
+            catch(Exception assetFailure){
+                job.check();try(InputStream input=resolver.openInputStream(item.uri)){if(input==null)return null;}catch(Exception e){return null;}
+            }
         }
-        String title=item.name,artist="Unknown artist",album="Local collection",format="Audio";
+        String title=item.name,artist="Unknown artist",format="Audio";
         int dot=title.lastIndexOf('.');if(dot>0){format=title.substring(dot+1).toUpperCase(Locale.ROOT);title=title.substring(0,dot);}
         int sep=title.indexOf(" - ");if(sep>0){artist=title.substring(0,sep);title=title.substring(sep+3);}
-        long duration=0;Track.Tags tags=null;
-        MediaMetadataRetriever m=new MediaMetadataRetriever();
-        try{
-            m.setDataSource(context,item.uri);
-            tags=Track.readTags(m);
-            String a=m.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE),b=m.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST),
-                    c=m.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM),d=m.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
-            if(a!=null&&!a.trim().isEmpty())title=a;if(b!=null&&!b.trim().isEmpty())artist=b;if(c!=null&&!c.trim().isEmpty())album=c;
-            if(d!=null)duration=Long.parseLong(d);
-        }catch(Exception e){result.metadataUnavailable++;}
-        finally{try{m.release();}catch(Exception ignored){}}
-        job.check();
-        Track track=new Track(item.uri.toString(),title,artist,album,format,duration,false);
-        if(tags!=null)track.applyTags(tags);return track;
+        if(title.trim().isEmpty())title="Unknown track";
+        Track track=new Track(item.uri.toString(),title,artist,album,format,0,false);
+        track.metadataPending=true;
+        result.metadataPending++;return track;
     }
 }
