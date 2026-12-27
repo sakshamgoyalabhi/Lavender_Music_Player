@@ -46,10 +46,16 @@ The supplied APK was successfully compiled, zip-aligned and verified using Andro
 
 # Lavender\_Music\_Player
 
-# \[Home Screen\](./Lavender Music Home.jpg)
+## App Screenshots
 
-\[Lab\](./Lavender Music lab.jpg)
+### Home Screen
+![Home Screen](./Lavender%20Music%20Home.jpg)
 
-\[Fav\](./Lavender Music Fav.jpg)
+### Lab
+![Lab](./Lavender%20Music%20lab.jpg)
 
-\[Settings\](./Lavender Music Setting.jpg)
+### Favourites
+![Favourites](./Lavender%20Music%20Fav.jpg)
+
+### Settings
+![Settings](./Lavender%20Music%20Setting.jpg)
